@@ -183,8 +183,11 @@ jarul uses the static fallback (it does not continue down the chain).
   a missing wallpaper.
 - `palette-mode = "off"` in config skips all of this and uses the static
   palette. Mirrors shelljar's `color-scheme "tonal-spot" | "off"` vocabulary.
-- Window chrome: near-transparent backdrop, small corner radius (single-digit
-  pixels, "small curve"), accent strokes drawn on the corners.
+- Window chrome: translucent panel (`opacity`, default 0.82), small corner
+  radius, accent strokes. Backdrop blur: compositor protocols
+  (`ext-background-effect-v1`, `org_kde_kwin_blur`) or compositor layer rules
+  matching namespace `jarul`. Closing plays a short pixelate-out animation.
+  See README. Config keys: `opacity`, `blur` (bool), `close-animation` (bool).
 
 ## 9. dmenu mode (`jarul --dmenu`)
 
@@ -222,7 +225,11 @@ grid-columns = 5         # grid layout only, valid 1..16
 result-limit = 50        # max visible results, valid 1..500
 palette-mode = "tonal-spot"   # "tonal-spot" | "off"
 wallpaper-path = ""      # "" = auto-detect chain (section 8)
-vim-bindings = false     # true = j/k/h/l navigation, g/G first/last
+vim-bindings = false     # true = modal: Esc for normal mode (hjkl, gg/G, f, : / ?)
+opacity = 0.82
+blur = true
+close-animation = true
+icon-theme = ""
 
 [weights]                # matcher field weights, valid 0.0..1.0 each
 name = 1.00

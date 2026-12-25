@@ -1,3 +1,5 @@
+//! Discovery of installed applications from `.desktop` files.
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -5,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 use freedesktop_desktop_entry::DesktopEntry;
 
+/// One launchable application, already filtered (no hidden or non-app entries).
 #[derive(Clone, Debug)]
 pub struct Entry {
+    /// Desktop file id, the stable key for favorites and usage counts.
     pub id: String,
     pub name: String,
     pub generic: Option<String>,
@@ -14,7 +18,10 @@ pub struct Entry {
     pub keywords: Vec<String>,
     pub categories: Vec<String>,
     pub icon: Option<String>,
+    /// Program and arguments with field codes (`%u` etc.) already removed.
     pub exec: Vec<String>,
+    /// The program needs a terminal window (`Terminal=true`).
+    pub terminal: bool,
 }
 
 fn locale() -> String {
@@ -45,6 +52,7 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// All `.desktop` files under `<dir>/applications`, recursively.
 fn walk_applications(dir: &Path) -> Vec<PathBuf> {
     let root = dir.join("applications");
     let mut out = Vec::new();
@@ -65,6 +73,8 @@ fn walk_applications(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Scans every XDG data dir for applications. The first file seen for an id
+/// wins (user dirs shadow system ones). Sorted by name.
 pub fn discover() -> Vec<Entry> {
     let locale = locale();
     let locales = [locale];
@@ -120,6 +130,7 @@ pub fn discover() -> Vec<Entry> {
                 categories,
                 icon,
                 exec,
+                terminal: entry.terminal(),
             });
         }
     }

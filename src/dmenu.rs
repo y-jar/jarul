@@ -1,75 +1,180 @@
+//! `jarul --dmenu`: filter lines from stdin, print the chosen line to stdout.
+//!
+//! Exit code 0 means a line was chosen; 1 means the user cancelled (Esc).
+//! No state or cache files are written in this mode.
+
 use std::io::Read;
 
-use egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Context, FontId, Id, RichText, Vec2};
 
+use crate::config::{Config, Weights};
 use crate::matcher::Scorer;
+use crate::nav::{self, Move};
 use crate::overlay::{Control, Ui};
 use crate::palette;
+use crate::ui::panel::{search_box, Panel};
+use crate::ui::theme::Theme;
+use crate::ui::tile::{tile, Tile, TileKind, TEXT_ROW_HEIGHT};
+use crate::vim::{Action, Mode, Vim};
+
+const SEARCH_ID: &str = "dmenu-query";
 
 pub struct Dmenu {
     options: Vec<String>,
+    scorer: Scorer,
+    theme: Theme,
+    vim: Vim,
+    blur: bool,
+    close_animation: bool,
+    scroll_speed: f32,
+
     query: String,
-    last_query: Option<String>,
+    last_query: String,
+    /// Indices into `options`, best match first.
     filtered: Vec<usize>,
     selected: usize,
-    first_frame: bool,
     scroll_to_selection: bool,
-    vim_bindings: bool,
+    themed: bool,
+    focus_search: bool,
 }
 
 impl Dmenu {
     pub fn new(options: Vec<String>) -> Dmenu {
-        let vim_bindings = crate::config::Config::load().vim_bindings;
-        Dmenu {
+        // dmenu mode uses the static palette so it starts instantly and never
+        // reads wallpapers; only the user's visual settings are honored.
+        let config = Config::load();
+        let theme = Theme::new(palette::fallback(), config.opacity);
+        let mut dmenu = Dmenu {
             options,
+            scorer: Scorer::new(Weights::default()),
+            theme,
+            vim: Vim::new(config.vim_bindings),
+            blur: config.blur,
+            close_animation: config.close_animation,
+            scroll_speed: config.scroll_speed,
             query: String::new(),
-            last_query: None,
+            last_query: String::new(),
             filtered: Vec::new(),
             selected: 0,
-            first_frame: true,
             scroll_to_selection: false,
-            vim_bindings,
-        }
+            themed: false,
+            focus_search: true,
+        };
+        dmenu.refresh();
+        dmenu
     }
 
-    fn recompute(&mut self) {
+    /// Rebuilds `filtered` from the query (all options when empty).
+    fn refresh(&mut self) {
         let query = self.query.trim().to_owned();
-        if self.last_query.as_deref() == Some(query.as_str()) {
-            return;
-        }
-        self.last_query = Some(query.clone());
-
         self.filtered = if query.is_empty() {
             (0..self.options.len()).collect()
         } else {
-            let mut scorer = Scorer::new(crate::config::Weights::default());
-            let mut scored: Vec<(usize, f64)> = self
-                .options
-                .iter()
-                .enumerate()
-                .filter_map(|(index, option)| {
-                    let score = scorer.score_text(option, &query);
-                    (score > 0.0).then_some((index, score))
-                })
-                .collect();
+            let mut scored: Vec<(usize, f64)> = Vec::new();
+            for (index, option) in self.options.iter().enumerate() {
+                let score = self.scorer.score_text(option, &query);
+                if score > 0.0 {
+                    scored.push((index, score));
+                }
+            }
             scored.sort_by(|a, b| b.1.total_cmp(&a.1));
             scored.into_iter().map(|(index, _)| index).collect()
         };
-        self.selected = 0;
-        self.scroll_to_selection = true;
+        self.last_query = self.query.clone();
     }
-}
 
-fn color(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    let mut out: String = text.chars().take(max).collect();
-    if text.chars().count() > max {
-        out.push('…');
+    fn move_selection(&mut self, movement: Move) {
+        let new = nav::step(self.selected, self.filtered.len(), 1, movement);
+        if new != self.selected {
+            self.selected = new;
+            self.scroll_to_selection = true;
+        }
     }
-    out
+
+    /// Prints the option at `option_index` and closes with success.
+    fn choose(&self, option_index: usize, ctl: &mut Control) {
+        println!("{}", self.options[option_index]);
+        ctl.close_with(0);
+    }
+
+    fn handle_keys(&mut self, ctx: &Context, ctl: &mut Control) {
+        let (escape, enter, up, down, home, end) = ctx.input(|i| {
+            use egui::Key::*;
+            (
+                i.key_pressed(Escape),
+                i.key_pressed(Enter),
+                i.key_pressed(ArrowUp),
+                i.key_pressed(ArrowDown),
+                i.key_pressed(Home),
+                i.key_pressed(End),
+            )
+        });
+
+        // In normal mode typed characters are commands, not search text.
+        let typed: Vec<char> = if self.vim.mode() == Mode::Normal {
+            ctx.input_mut(|i| {
+                let chars = i
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Text(text) => Some(text.chars().collect::<Vec<_>>()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                i.events
+                    .retain(|event| !matches!(event, egui::Event::Text(_)));
+                chars
+            })
+        } else {
+            Vec::new()
+        };
+
+        if escape {
+            let action = self.vim.on_escape();
+            self.apply_action(action, ctl);
+            if self.vim.mode() == Mode::Normal {
+                ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID)));
+            }
+        }
+        for ch in typed {
+            let action = self.vim.on_char(ch);
+            self.apply_action(action, ctl);
+        }
+
+        if enter {
+            if let Some(&index) = self.filtered.get(self.selected) {
+                self.choose(index, ctl);
+            }
+        }
+        if up {
+            self.move_selection(Move::Up);
+        }
+        if down {
+            self.move_selection(Move::Down);
+        }
+        if home && self.query.is_empty() {
+            self.move_selection(Move::First);
+        }
+        if end && self.query.is_empty() {
+            self.move_selection(Move::Last);
+        }
+    }
+
+    /// Applies a vim action. Favorites, commands and help do not exist in dmenu mode.
+    fn apply_action(&mut self, action: Action, ctl: &mut Control) {
+        match action {
+            Action::Move(movement) => self.move_selection(movement),
+            Action::EnterInsert { clear } => {
+                if clear {
+                    self.query.clear();
+                }
+                self.focus_search = true;
+            }
+            Action::Close => ctl.close(),
+            Action::None | Action::ToggleFavorite | Action::EnterCommand | Action::ShowHelp => {}
+        }
+    }
 }
 
 impl Ui for Dmenu {
@@ -77,197 +182,122 @@ impl Ui for Dmenu {
         1
     }
 
-    fn update(&mut self, ctx: &egui::Context, ctl: &mut Control) {
-        let p = palette::fallback();
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = color(p.bg);
-        visuals.window_fill = color(p.surface);
-        visuals.extreme_bg_color = color(p.surface_raised);
-        visuals.faint_bg_color = color(p.bg);
-        visuals.override_text_color = Some(color(p.text));
-        visuals.selection.bg_fill = color(p.surface_raised);
-        visuals.selection.stroke = Stroke::new(1.0_f32, color(p.accent));
-        visuals.widgets.noninteractive.bg_fill = color(p.surface);
-        visuals.widgets.inactive.bg_fill = color(p.surface_raised);
-        visuals.widgets.hovered.bg_fill = color(p.surface_raised);
-        visuals.widgets.active.bg_fill = color(p.surface_raised);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, color(p.text_muted));
-        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
-        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
-        visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
-        ctx.set_visuals(visuals);
+    fn wants_compositor_blur(&self) -> bool {
+        self.blur
+    }
 
-        if self.first_frame {
-            self.first_frame = false;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("dmenu-query")));
+    fn scroll_speed(&self) -> f32 {
+        self.scroll_speed
+    }
+
+    fn wants_close_animation(&self) -> bool {
+        self.close_animation
+    }
+
+    fn update(&mut self, ctx: &Context, ctl: &mut Control) {
+        if !self.themed {
+            self.theme.apply(ctx);
+            self.themed = true;
         }
 
-        let (esc, enter, down, up, home, end) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Escape),
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::Home),
-                i.key_pressed(egui::Key::End),
-            )
-        });
-
-        if esc {
-            ctl.close = true;
-            return;
-        }
-
-        self.recompute();
-
-        if enter && !self.filtered.is_empty() {
-            let index = self.filtered[self.selected.min(self.filtered.len() - 1)];
-            println!("{}", self.options[index]);
-            ctl.close = true;
-            ctl.exit_code = Some(0);
-            return;
-        }
-        if down && !self.filtered.is_empty() {
-            self.selected = (self.selected + 1).min(self.filtered.len() - 1);
-            self.scroll_to_selection = true;
-        }
-        if up && self.selected > 0 {
-            self.selected -= 1;
-            self.scroll_to_selection = true;
-        }
-        if home {
+        self.handle_keys(ctx, ctl);
+        if self.query != self.last_query {
             self.selected = 0;
             self.scroll_to_selection = true;
-        }
-        if end && !self.filtered.is_empty() {
-            self.selected = self.filtered.len() - 1;
-            self.scroll_to_selection = true;
+            self.refresh();
         }
 
-        if self.vim_bindings {
-            let (j, k, g, shift_g) = ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::J),
-                    i.key_pressed(egui::Key::K),
-                    i.key_pressed(egui::Key::G),
-                    i.modifiers.shift && i.key_pressed(egui::Key::G),
-                )
-            });
-            if j && !self.filtered.is_empty() {
-                self.selected = (self.selected + 1).min(self.filtered.len() - 1);
-                self.scroll_to_selection = true;
-            }
-            if k && self.selected > 0 {
-                self.selected -= 1;
-                self.scroll_to_selection = true;
-            }
-            if g {
-                self.selected = 0;
-                self.scroll_to_selection = true;
-            }
-            if shift_g && !self.filtered.is_empty() {
-                self.selected = self.filtered.len() - 1;
-                self.scroll_to_selection = true;
-            }
-        }
+        let theme = self.theme;
+        let search_id = Id::new(SEARCH_ID);
+        let typing = self.vim.mode() == Mode::Insert;
+        let mut chosen = None;
 
-        let accent = color(p.accent);
-        let text = color(p.text);
-        let muted = color(p.text_muted);
+        Panel.show(ctx, &theme, |ui| {
+            let search = search_box(ui, search_id, &mut self.query, "Filter");
+            if search.clicked() {
+                self.vim.enter_insert();
+            }
+            if typing && self.focus_search {
+                search.request_focus();
+            }
+            self.focus_search = false;
+            ctl.cursor_rect = Some(search.rect);
+            ui.add_space(10.0);
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(color(p.bg))
-                    .stroke(Stroke::new(1.0_f32, color(p.line)))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(14)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let search = ui.add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::TextEdit::singleline(&mut self.query)
-                            .id(egui::Id::new("dmenu-query"))
-                            .hint_text("Filter"),
-                    );
-                    if search.changed() {
-                        self.selected = 0;
-                        self.scroll_to_selection = true;
+            egui::ScrollArea::vertical()
+                .id_salt("dmenu-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.filtered.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("No matches")
+                                    .font(FontId::proportional(14.0))
+                                    .color(theme.muted),
+                            );
+                        });
+                        return;
                     }
-                    ctl.cursor_rect = Some(search.rect);
-                });
-                ui.add_space(10.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("dmenu-scroll")
-                    .show(ui, |ui| {
-                        if self.filtered.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("No matches")
-                                        .font(FontId::proportional(14.0))
-                                        .color(muted),
-                                );
-                            });
-                        } else {
-                            for (i, &option_index) in self.filtered.iter().enumerate() {
-                                let is_selected = i == self.selected;
-                                let (rect, response) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 32.0),
-                                    Sense::click(),
-                                );
-                                if ui.is_rect_visible(rect) {
-                                    let painter = ui.painter();
-                                    painter.rect_filled(
-                                        rect,
-                                        6.0,
-                                        if is_selected {
-                                            color(p.surface_raised)
-                                        } else {
-                                            color(p.surface)
-                                        },
-                                    );
-                                    if is_selected {
-                                        painter.rect_stroke(
-                                            rect,
-                                            6.0,
-                                            Stroke::new(2.0_f32, accent),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                    painter.text(
-                                        Pos2::new(rect.left() + 10.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        truncate(&self.options[option_index], 80),
-                                        FontId::proportional(13.0),
-                                        text,
-                                    );
-                                }
-                                if response.clicked() {
-                                    println!("{}", self.options[option_index]);
-                                    ctl.close = true;
-                                    ctl.exit_code = Some(0);
-                                }
-                                if is_selected && self.scroll_to_selection {
-                                    self.scroll_to_selection = false;
-                                    response.scroll_to_me(None);
-                                }
-                            }
+                    for (position, &option_index) in self.filtered.iter().enumerate() {
+                        let content = Tile {
+                            name: &self.options[option_index],
+                            detail: None,
+                            icon: None,
+                            selected: position == self.selected,
+                            favorite: false,
+                            accent: theme.accent,
+                        };
+                        let size = Vec2::new(ui.available_width(), TEXT_ROW_HEIGHT);
+                        let response = tile(ui, TileKind::Text, size, &theme, &content);
+                        if response.clicked() {
+                            chosen = Some(option_index);
                         }
-                    });
-            });
+                        if content.selected && self.scroll_to_selection {
+                            self.scroll_to_selection = false;
+                            response.scroll_to_me(None);
+                        }
+                    }
+                });
+        });
+
+        if typing {
+            ctx.memory_mut(|m| m.request_focus(search_id));
+        }
+        if let Some(index) = chosen {
+            self.choose(index, ctl);
+        }
     }
 }
 
+/// Reads newline-separated options from stdin, skipping empty lines.
 pub fn read_stdin() -> Vec<String> {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return Vec::new();
     }
+    parse_options(&input)
+}
+
+/// Splits raw input into options, dropping empty lines.
+fn parse_options(input: &str) -> Vec<String> {
     input
         .lines()
-        .map(str::to_owned)
         .filter(|line| !line.is_empty())
+        .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_options_skips_empty_lines() {
+        assert_eq!(parse_options("a\n\nb\n"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn parse_options_of_nothing_is_empty() {
+        assert!(parse_options("").is_empty());
+    }
 }

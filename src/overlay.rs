@@ -1,12 +1,20 @@
+//! Wayland layer-shell overlay: window, EGL context, egui frame loop, input.
+//!
+//! This is the only file that talks to Wayland. UI code implements [`Ui`] and
+//! never sees a Wayland type.
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::blur::CompositorBlur;
+use crate::pixelate::{self, Pixelate};
 use calloop::ping::{make_ping, Ping};
-use calloop::{EventLoop, LoopSignal};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use egui_glow::glow;
 use glutin::config::{Config, ConfigTemplateBuilder};
@@ -40,21 +48,75 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
+/// Initial surface size in logical pixels.
 const DEFAULT_WIDTH: u32 = 720;
 const DEFAULT_HEIGHT: u32 = 520;
+/// Largest texture egui may allocate.
+const MAX_TEXTURE_SIDE: usize = 2048;
+/// How long a keyboard-focus loss may last before the launcher closes.
+///
+/// Some compositors (mango included) briefly move keyboard focus away from a
+/// layer surface and straight back on every mouse click. Closing at once on
+/// "focus lost" made every click close the launcher before the click was even
+/// delivered. A real click-away never gets focus back, so it still closes.
+const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(120);
 
+/// Linux evdev button codes as reported by `wl_pointer`.
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+
+/// Per-frame requests from the UI back to the window.
 #[derive(Default)]
 pub struct Control {
-    pub close: bool,
+    /// Set by [`Control::close`] / [`Control::close_with`].
+    pub should_close: bool,
+    /// Exit code to use when closing; `None` means [`Ui::exit_code_on_close`].
     pub exit_code: Option<i32>,
+    /// Where the text cursor is, so an input method can place its popup.
     pub cursor_rect: Option<egui::Rect>,
 }
 
-pub trait Ui {
-    fn update(&mut self, ctx: &egui::Context, ctl: &mut Control);
-    fn exit_code_on_close(&self) -> i32;
+impl Control {
+    /// Closes the window using the UI's default exit code.
+    pub fn close(&mut self) {
+        self.should_close = true;
+    }
+
+    /// Closes the window with an explicit exit code.
+    pub fn close_with(&mut self, code: i32) {
+        self.should_close = true;
+        self.exit_code = Some(code);
+    }
 }
 
+/// A screen drawn inside the overlay window.
+pub trait Ui {
+    /// Draws one frame.
+    fn update(&mut self, ctx: &egui::Context, ctl: &mut Control);
+    /// Exit code used when the window closes without an explicit code (Esc).
+    fn exit_code_on_close(&self) -> i32;
+    /// Whether to ask the compositor (via protocols) to blur behind the window.
+    fn wants_compositor_blur(&self) -> bool;
+    /// Whether to play the pixelate-out animation when closing.
+    fn wants_close_animation(&self) -> bool;
+    /// Multiplier applied to mouse-wheel scrolling (touchpads are not scaled).
+    fn scroll_speed(&self) -> f32;
+}
+
+/// Scroll distance egui should apply for one Wayland axis event.
+///
+/// `absolute` is in logical pixels; a single wheel notch reports only about
+/// 10 to 15 of them, which feels like a crawl, so wheels are scaled by
+/// `wheel_speed`. Touchpads (`is_wheel == false`) already report the exact
+/// finger distance and are passed through. The sign is flipped because
+/// Wayland's positive means "down" while egui's positive moves content down.
+fn scroll_delta(absolute: f64, is_wheel: bool, wheel_speed: f32) -> f32 {
+    let scale = if is_wheel { wheel_speed } else { 1.0 };
+    -(absolute as f32) * scale
+}
+
+/// Opens the overlay, runs `app` until it closes and returns the exit code.
 pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
     let (globals, queue) = registry_queue_init(&conn).map_err(|e| format!("registry init: {e}"))?;
@@ -69,6 +131,13 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     layer.set_anchor(Anchor::empty());
     layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
     layer.set_size(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+
+    // Blur must be requested before the first commit so it applies immediately.
+    let compositor_blur = if app.wants_compositor_blur() {
+        CompositorBlur::request(&globals, &qh, &compositor, &surface)
+    } else {
+        None
+    };
     layer.commit();
 
     let text_input_manager: Option<ZwpTextInputManagerV3> =
@@ -77,9 +146,10 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     let egui_ctx = egui::Context::default();
     egui_ctx.set_fonts(egui::FontDefinitions::default());
 
-    let mut event_loop: EventLoop<State> =
+    let mut event_loop: EventLoop<'static, State> =
         EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let loop_signal = event_loop.get_signal();
+    let loop_handle = event_loop.handle();
     let (ping, ping_source) = make_ping().map_err(|e| format!("ping: {e}"))?;
 
     let mut state = State {
@@ -90,6 +160,7 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
         qh,
         layer,
         surface,
+        compositor_blur,
         text_input_manager,
         text_input: None,
         text_input_committed: false,
@@ -111,6 +182,9 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
         exit_code: 0,
         start: Instant::now(),
         loop_signal,
+        loop_handle,
+        focus_loss_pending: false,
+        scroll_is_wheel: true,
         ping,
         app: Box::new(app),
     };
@@ -146,6 +220,7 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     Ok(state.exit_code)
 }
 
+/// All window state shared by the Wayland callbacks and the render loop.
 struct State {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -154,6 +229,10 @@ struct State {
     qh: QueueHandle<State>,
     layer: LayerSurface,
     surface: wl_surface::WlSurface,
+    /// Blur registered through a protocol, if the compositor offers one.
+    /// Never read: it is held so the protocol objects stay alive.
+    #[allow(dead_code)]
+    compositor_blur: Option<CompositorBlur>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     text_input: Option<ZwpTextInputV3>,
     text_input_committed: bool,
@@ -175,35 +254,42 @@ struct State {
     exit_code: i32,
     start: Instant,
     loop_signal: LoopSignal,
+    loop_handle: LoopHandle<'static, State>,
+    /// A keyboard-focus loss is waiting out [`FOCUS_LOSS_GRACE`].
+    focus_loss_pending: bool,
+    /// The last scroll event came from a wheel (not a touchpad/finger).
+    scroll_is_wheel: bool,
     ping: Ping,
     app: Box<dyn Ui>,
 }
 
-fn raw_display_handle(conn: &Connection) -> RawDisplayHandle {
-    let ptr = conn.display().id().as_ptr();
-    RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-        NonNull::new(ptr as *mut c_void).expect("wl_display ptr"),
-    ))
+/// Wraps the connection's `wl_display` pointer for EGL.
+fn raw_display_handle(conn: &Connection) -> Result<RawDisplayHandle, String> {
+    let ptr = NonNull::new(conn.display().id().as_ptr() as *mut c_void)
+        .ok_or_else(|| "wl_display pointer is null".to_owned())?;
+    Ok(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr)))
 }
 
-fn raw_window_handle(surface: &wl_surface::WlSurface) -> RawWindowHandle {
-    let ptr = surface.id().as_ptr();
-    RawWindowHandle::Wayland(WaylandWindowHandle::new(
-        NonNull::new(ptr as *mut c_void).expect("wl_surface ptr"),
-    ))
+/// Wraps a `wl_surface` pointer for EGL.
+fn raw_window_handle(surface: &wl_surface::WlSurface) -> Result<RawWindowHandle, String> {
+    let ptr = NonNull::new(surface.id().as_ptr() as *mut c_void)
+        .ok_or_else(|| "wl_surface pointer is null".to_owned())?;
+    Ok(RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr)))
 }
 
 impl State {
+    /// Surface size in physical pixels (never zero).
     fn pixel_size(&self) -> (NonZeroU32, NonZeroU32) {
         let (w, h) = self.logical_size;
-        (
-            NonZeroU32::new(((w as f64 * self.scale) as u32).max(1)).unwrap(),
-            NonZeroU32::new(((h as f64 * self.scale) as u32).max(1)).unwrap(),
-        )
+        let to_pixels = |logical: u32| {
+            let pixels = ((f64::from(logical) * self.scale) as u32).max(1);
+            NonZeroU32::new(pixels).unwrap_or(NonZeroU32::MIN)
+        };
+        (to_pixels(w), to_pixels(h))
     }
 
     fn init_egl(&mut self) -> Result<(), String> {
-        let raw_display = raw_display_handle(&self.conn);
+        let raw_display = raw_display_handle(&self.conn)?;
         let display = unsafe { Display::new(raw_display, DisplayApiPreference::Egl) }
             .map_err(|e| format!("EGL display: {e}"))?;
 
@@ -216,7 +302,7 @@ impl State {
             .next()
             .ok_or_else(|| "no EGL config".to_owned())?;
 
-        let raw_window = raw_window_handle(&self.surface);
+        let raw_window = raw_window_handle(&self.surface)?;
         let (pw, ph) = self.pixel_size();
         let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_window, pw, ph);
         let egl_surface = unsafe { display.create_window_surface(&config, &attrs) }
@@ -276,7 +362,7 @@ impl State {
             viewport_id: egui::ViewportId::ROOT,
             viewports,
             screen_rect: Some(screen),
-            max_texture_side: Some(2048),
+            max_texture_side: Some(MAX_TEXTURE_SIDE),
             time: Some(self.start.elapsed().as_secs_f64()),
             events: self.events.drain(..).collect(),
             ..Default::default()
@@ -299,16 +385,15 @@ impl State {
             }
         }
 
-        if ctl.close {
-            self.exit_code = ctl
-                .exit_code
-                .unwrap_or_else(|| self.app.exit_code_on_close());
-            self.loop_signal.stop();
-        }
-
         let primitives = self.egui_ctx.tessellate(output.shapes, ppp);
         painter.clear(size_px, [0.0, 0.0, 0.0, 0.0]);
         painter.paint_and_update_textures(size_px, ppp, &primitives, &output.textures_delta);
+
+        // On the closing frame, keep a copy of what was just painted for the
+        // pixelate-out animation (must happen before the buffer swap).
+        let snapshot = (ctl.should_close && self.app.wants_close_animation())
+            .then(|| Pixelate::capture(painter.gl().clone(), pw.get() as i32, ph.get() as i32))
+            .flatten();
 
         let _ = self.egl_surface.as_ref().map(|s| s.swap_buffers(context));
 
@@ -317,6 +402,53 @@ impl State {
         self.surface
             .frame(&self.qh, FrameCallbackData(self.surface.clone()));
         self.layer.commit();
+
+        if ctl.should_close {
+            self.exit_code = ctl
+                .exit_code
+                .unwrap_or_else(|| self.app.exit_code_on_close());
+            if let Some(snapshot) = snapshot {
+                self.play_close_animation(snapshot);
+            }
+            self.loop_signal.stop();
+        }
+    }
+
+    /// Replays the last frame as growing pixel blocks, then returns.
+    ///
+    /// Runs synchronously (about 200 ms): the launcher is closing anyway, so
+    /// there is no input to serve, and a plain loop keeps the code simple.
+    fn play_close_animation(&mut self, mut snapshot: Pixelate) {
+        let (pw, ph) = self.pixel_size();
+        let (Some(context), Some(egl_surface)) = (&self.context, &self.egl_surface) else {
+            return;
+        };
+        let started = Instant::now();
+        while let Some(level) = pixelate::level_at(started.elapsed()) {
+            snapshot.draw_level(level);
+            let _ = egl_surface.swap_buffers(context);
+            self.surface
+                .damage_buffer(0, 0, pw.get() as i32, ph.get() as i32);
+            self.layer.commit();
+            let _ = self.conn.flush();
+            std::thread::sleep(pixelate::STEP);
+        }
+    }
+
+    /// Closes after [`FOCUS_LOSS_GRACE`] unless keyboard focus comes back.
+    fn schedule_close_on_focus_loss(&mut self) {
+        if self.focus_loss_pending {
+            return;
+        }
+        self.focus_loss_pending = true;
+        let timer = Timer::from_duration(FOCUS_LOSS_GRACE);
+        let _ = self.loop_handle.insert_source(timer, |_, _, state| {
+            if state.focus_loss_pending && !state.keyboard_focus {
+                state.close_with_default();
+            }
+            state.focus_loss_pending = false;
+            TimeoutAction::Drop
+        });
     }
 
     fn close_with_default(&mut self) {
@@ -345,11 +477,9 @@ impl State {
                 modifiers,
             });
         }
-        if pressed {
-            if let Some(text) = event.utf8 {
-                if !self.text_input_committed {
-                    self.events.push_back(egui::Event::Text(text));
-                }
+        if pressed && !self.text_input_committed {
+            if let Some(text) = event.utf8.as_deref().and_then(printable_text) {
+                self.events.push_back(egui::Event::Text(text));
             }
         }
         self.dirty = true;
@@ -357,9 +487,9 @@ impl State {
 
     fn push_pointer_button(&mut self, pos: (f64, f64), button: u32, pressed: bool) {
         let button = match button {
-            0x110 => egui::PointerButton::Primary,
-            0x111 => egui::PointerButton::Secondary,
-            0x112 => egui::PointerButton::Middle,
+            BTN_LEFT => egui::PointerButton::Primary,
+            BTN_RIGHT => egui::PointerButton::Secondary,
+            BTN_MIDDLE => egui::PointerButton::Middle,
             _ => return,
         };
         self.events.push_back(egui::Event::PointerButton {
@@ -370,6 +500,18 @@ impl State {
         });
         self.dirty = true;
     }
+}
+
+/// Text worth sending to egui as typed input, or `None` if there is none.
+///
+/// Wayland reports control characters as the "text" of keys like Backspace
+/// (`\x08`), Tab (`\t`), Escape (`\x1b`) and Enter (`\r`). egui would insert
+/// them into the search box as invisible characters, which silently breaks
+/// matching (for example, `bl` + Backspace left `b\x08`). Those keys already
+/// arrive as `Key` events, so the text is dropped.
+fn printable_text(text: &str) -> Option<String> {
+    let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+    (!printable.is_empty()).then_some(printable)
 }
 
 fn map_keysym(keysym: Keysym) -> Option<egui::Key> {
@@ -418,7 +560,9 @@ impl Dispatch2<ZwpTextInputV3, State> for TextInputData {
     ) {
         if let zwp_text_input_v3::Event::CommitString { text: Some(text) } = event {
             state.text_input_committed = true;
-            state.events.push_back(egui::Event::Text(text));
+            if let Some(text) = printable_text(&text) {
+                state.events.push_back(egui::Event::Text(text));
+            }
             state.dirty = true;
         }
     }
@@ -524,6 +668,7 @@ impl OutputHandler for State {
 
 impl LayerShellHandler for State {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        // The compositor destroyed the surface: nothing left to animate.
         self.close_with_default();
     }
 
@@ -621,6 +766,7 @@ impl KeyboardHandler for State {
     ) {
         if self.layer.wl_surface() == surface {
             self.keyboard_focus = true;
+            self.focus_loss_pending = false;
             self.text_input_committed = false;
             if let Some(text_input) = &self.text_input {
                 text_input.enable();
@@ -643,7 +789,7 @@ impl KeyboardHandler for State {
                 text_input.disable();
                 text_input.commit();
             }
-            self.close_with_default();
+            self.schedule_close_on_focus_loss();
         }
     }
 
@@ -724,7 +870,32 @@ impl PointerHandler for State {
                 PointerEventKind::Release { button, .. } => {
                     self.push_pointer_button(event.position, button, false);
                 }
-                PointerEventKind::Axis { .. } => {}
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    source,
+                    ..
+                } => {
+                    if let Some(source) = source {
+                        // Sent just before the axis values of the same frame.
+                        self.scroll_is_wheel = !matches!(
+                            source,
+                            wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous
+                        );
+                    }
+                    if horizontal.absolute != 0.0 || vertical.absolute != 0.0 {
+                        let speed = self.app.scroll_speed();
+                        self.events.push_back(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(
+                                scroll_delta(horizontal.absolute, self.scroll_is_wheel, speed),
+                                scroll_delta(vertical.absolute, self.scroll_is_wheel, speed),
+                            ),
+                            modifiers: self.egui_modifiers(),
+                        });
+                        self.dirty = true;
+                    }
+                }
             }
         }
     }
@@ -740,3 +911,38 @@ impl ProvidesRegistryState for State {
 }
 
 sctk::delegate_dispatch2!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::{printable_text, scroll_delta};
+
+    #[test]
+    fn wheel_scroll_is_scaled_and_flipped() {
+        assert_eq!(scroll_delta(10.0, true, 4.0), -40.0);
+        assert_eq!(scroll_delta(-10.0, true, 4.0), 40.0);
+    }
+
+    #[test]
+    fn touchpad_scroll_is_not_scaled() {
+        assert_eq!(scroll_delta(10.0, false, 4.0), -10.0);
+    }
+
+    #[test]
+    fn letters_and_symbols_pass_through() {
+        assert_eq!(printable_text("a").as_deref(), Some("a"));
+        assert_eq!(printable_text(":").as_deref(), Some(":"));
+        assert_eq!(printable_text("é").as_deref(), Some("é"));
+    }
+
+    #[test]
+    fn control_characters_are_dropped() {
+        for control in ["\u{8}", "\t", "\u{1b}", "\r", "\n", "\u{7f}"] {
+            assert_eq!(printable_text(control), None, "{control:?}");
+        }
+    }
+
+    #[test]
+    fn controls_are_stripped_from_mixed_text() {
+        assert_eq!(printable_text("a\u{8}b").as_deref(), Some("ab"));
+    }
+}

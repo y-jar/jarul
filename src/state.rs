@@ -1,3 +1,5 @@
+//! Persistent launcher state: favorites and per-app launch counts.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -6,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
+/// On-disk shape of `favorites` (kept in `pins.toml` for compatibility with
+/// versions that called favorites "pins").
 #[derive(Serialize, Deserialize, Default)]
 struct PinsFile {
     ids: Vec<String>,
@@ -16,12 +20,18 @@ struct UsageFile {
     counts: BTreeMap<String, u64>,
 }
 
+/// Persistent user state: favorites (ordered) and launch counts.
+///
+/// Writes are atomic (temp file + rename). A missing state directory makes
+/// the state in-memory only.
 pub struct State {
     pins: Vec<String>,
     usage: BTreeMap<String, u64>,
     state_dir: Option<PathBuf>,
 }
 
+/// Reads a TOML file, returning the default on any problem (reported on stderr
+/// when the file exists but is malformed).
 fn load_toml<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
     match fs::read_to_string(path) {
         Ok(text) => match toml::from_str(&text) {
@@ -38,6 +48,8 @@ fn load_toml<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
     }
 }
 
+/// Writes `text` to a temp file then renames it over `path`, so a crash never
+/// leaves a half-written state file.
 fn write_atomic(path: &PathBuf, text: &str) {
     let Some(dir) = path.parent() else { return };
     if fs::create_dir_all(dir).is_err() {
@@ -68,32 +80,45 @@ impl State {
         }
     }
 
-    pub fn pins(&self) -> &[String] {
+    /// Favorite ids in the order they were added.
+    pub fn favorites(&self) -> &[String] {
         &self.pins
     }
 
-    pub fn is_pinned(&self, id: &str) -> bool {
+    pub fn is_favorite(&self, id: &str) -> bool {
         self.pins.iter().any(|p| p == id)
     }
 
-    pub fn pin(&mut self, id: &str) {
-        if !self.is_pinned(id) {
+    /// Adds `id` to the end of the favorites (no-op if already present).
+    pub fn favorite(&mut self, id: &str) {
+        if !self.is_favorite(id) {
             self.pins.push(id.to_owned());
             self.save_pins();
         }
     }
 
-    pub fn unpin(&mut self, id: &str) {
+    /// Removes `id` from the favorites.
+    pub fn unfavorite(&mut self, id: &str) {
         if let Some(pos) = self.pins.iter().position(|p| p == id) {
             self.pins.remove(pos);
             self.save_pins();
         }
     }
 
+    /// Removes every favorite.
+    pub fn clear_favorites(&mut self) {
+        if !self.pins.is_empty() {
+            self.pins.clear();
+            self.save_pins();
+        }
+    }
+
+    /// How many times `id` has been launched.
     pub fn usage(&self, id: &str) -> u64 {
         self.usage.get(id).copied().unwrap_or(0)
     }
 
+    /// Records one launch of `id`.
     pub fn bump(&mut self, id: &str) {
         *self.usage.entry(id.to_owned()).or_insert(0) += 1;
         self.save_usage();
@@ -127,18 +152,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pin_order_is_append_preserving() {
+    fn favorite_order_is_append_preserving() {
         let mut state = State {
             pins: Vec::new(),
             usage: BTreeMap::new(),
             state_dir: None,
         };
-        state.pin("b");
-        state.pin("a");
-        state.pin("b");
-        assert_eq!(state.pins(), &["b".to_owned(), "a".to_owned()]);
-        state.unpin("b");
-        assert_eq!(state.pins(), &["a".to_owned()]);
+        state.favorite("b");
+        state.favorite("a");
+        state.favorite("b");
+        assert_eq!(state.favorites(), &["b".to_owned(), "a".to_owned()]);
+        state.unfavorite("b");
+        assert_eq!(state.favorites(), &["a".to_owned()]);
+    }
+
+    #[test]
+    fn clear_favorites_empties_list() {
+        let mut state = State {
+            pins: vec!["a".to_owned()],
+            usage: BTreeMap::new(),
+            state_dir: None,
+        };
+        state.clear_favorites();
+        assert!(state.favorites().is_empty());
     }
 
     #[test]

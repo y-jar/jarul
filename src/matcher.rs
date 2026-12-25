@@ -1,13 +1,17 @@
+//! Weighted fuzzy matching of search text against application fields.
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher, Utf32Str};
 
 use crate::config::Weights;
 use crate::entries::Entry;
 
+/// Small score bonus for frequently launched apps (capped at 20 launches).
 pub fn usage_boost(n: u64) -> f64 {
     n.min(20) as f64 * 0.005
 }
 
+/// Scores text with `nucleo`, weighting each desktop-entry field.
 pub struct Scorer {
     matcher: NucleoMatcher,
     weights: Weights,
@@ -21,6 +25,7 @@ impl Scorer {
         }
     }
 
+    /// Relevance of `text` for `query`, `0.0` when it does not match.
     pub fn score_text(&mut self, text: &str, query: &str) -> f64 {
         if query.trim().is_empty() || text.is_empty() {
             return 0.0;
@@ -33,6 +38,7 @@ impl Scorer {
             .unwrap_or(0.0)
     }
 
+    /// Best weighted field score for `entry`.
     pub fn score(&mut self, entry: &Entry, query: &str) -> f64 {
         if query.trim().is_empty() {
             return 0.0;
@@ -59,6 +65,7 @@ impl Scorer {
     }
 }
 
+/// Indices into `entries` of the best matches, best first, at most `limit`.
 pub fn rank(
     scorer: &mut Scorer,
     entries: &[Entry],
@@ -98,6 +105,7 @@ mod tests {
             categories: Vec::new(),
             icon: None,
             exec: vec![name.to_owned()],
+            terminal: false,
         }
     }
 
