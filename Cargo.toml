@@ -1,0 +1,27 @@
+[package]
+name = "jarul"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A Wayland-native application launcher and overlay surface"
+
+[dependencies]
+egui = "0.33"
+egui_glow = "0.33"
+glutin = "0.32"
+sctk = { package = "smithay-client-toolkit", version = "0.21", features = ["system"] }
+raw-window-handle = "0.6"
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+directories = "6"
+nucleo-matcher = "0.3"
+freedesktop-desktop-entry = { version = "0.8", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
