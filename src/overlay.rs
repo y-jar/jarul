@@ -141,7 +141,7 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     });
 
     event_loop
-        .dispatch(None, &mut state)
+        .run(None, &mut state, |_| {})
         .map_err(|e| format!("event loop: {e}"))?;
     Ok(state.exit_code)
 }
