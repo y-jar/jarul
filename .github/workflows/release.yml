@@ -1,6 +1,6 @@
 # Release: when a v* tag is pushed, build jarul for Linux x86_64 and attach a
 # .tar.gz, a .deb and SHA256SUMS to a DRAFT GitHub release. Publish the draft
-# yourself once the assets look right, then run `nix run .#update-release`
+# yourself once the assets look right, then run `nix run .#update -- hash`
 # (see README "Releasing").
 #
 # jarul is Linux and Wayland only: no Windows or macOS builds.

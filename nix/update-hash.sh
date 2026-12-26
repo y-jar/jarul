@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# `nix run .#update -- hash [version]`
+#
 # Refresh nix/release.nix from a published jarul git tag, so the `jarul-bin`
 # package has a matching hash for remote users of the flake.
 #
@@ -10,13 +12,6 @@
 # It only edits nix/release.nix: no commit, no push, no pull request. Review the
 # diff, then commit and push.
 #
-# Run it through the flake (the `--` hands the flags to this script instead of
-# to `nix run`):
-#
-#   nix run .#update-release -- -h
-#   nix run .#update-release            # newest v*.*.* tag on GitHub
-#   nix run .#update-release -- 0.1.2   # a specific version
-#   nix run .#update-release -- -v 0.1.2
 set -euo pipefail
 
 repo="y-jar/jarul"
@@ -26,9 +21,9 @@ version_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 
 usage() {
   cat <<'USAGE'
-update-release: refresh nix/release.nix from a published jarul tag
+update hash: refresh nix/release.nix from a published jarul tag
 
-usage: update-release [options] [VERSION]
+usage: update hash [options] [VERSION]
 
   VERSION        version to use, digits and dots: 0.1.2 (the git tag is v0.1.2;
                  default: the newest v*.*.* tag on GitHub)
@@ -36,18 +31,14 @@ usage: update-release [options] [VERSION]
   -n, --dry-run  print what would be written; do not change any file
   -h, --help     show this help
 
-Run from the repository root. Through the flake, pass the flags after `--`:
-
-  nix run .#update-release -- -h
-  nix run .#update-release
-  nix run .#update-release -- 0.1.2
-
-The script only edits nix/release.nix. Review `git diff`, then commit and push.
+Run it once the tag is pushed to GitHub. The hash is of the tag's source tree,
+so you do not need to wait for the release assets. Then review `git diff` and
+commit and push nix/release.nix.
 USAGE
 }
 
 die() {
-  echo "update-release: $*" >&2
+  echo "update hash: $*" >&2
   exit 1
 }
 
@@ -127,4 +118,5 @@ else
   echo "no change: ${release_file} was already up to date"
 fi
 
-echo "next: review the diff, then commit and push ${release_file}"
+echo
+echo "Next: git commit -am \"nix: release hash ${tag}\" && git push origin main"

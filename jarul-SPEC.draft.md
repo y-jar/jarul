@@ -50,8 +50,8 @@ using the jarwalls release mechanics.
 - `~/.config/jarul/config.toml` user config (see section 11).
 - dmenu mode as a separate entry point (`jarul --dmenu`), see section 9.
 - Flake with: source package, dev shell, checks, formatter, and an
-  `update-release` app that rewrites `release.nix` from a GitHub source
-  tarball hash (see section 12).
+  `update` app (`tag` bumps the version files, `hash` rewrites `release.nix` from a GitHub source
+  tarball hash) and a `help` app (see section 12).
 
 ## 4. Scope decisions (explicit)
 
@@ -257,17 +257,18 @@ Repo: `~/kilnjar/reposjar/jarul`, GitHub `y-jar/jarul`.
 - `nix/release.nix`: `{ version, url, hash }` for the latest GitHub source
   tarball; `hash = lib.fakeHash` sentinel until first release.
 - `nix/binary.nix`: consumes `release.nix`; errors politely with
-  `nix run .#update-release -- vX.Y.Z` instructions while the sentinel hash
+  `nix run .#update -- hash` instructions while the sentinel hash
   stands.
-- `nix/update-release.sh`: fetches the source tarball for `vX.Y.Z` from
+- `nix/update-hash.sh` (`update hash`) and `nix/update-tag.sh` (`update tag`, bumps
+  `Cargo.toml` and `Cargo.lock` with safety checks); `update-hash` fetches the source tarball for `vX.Y.Z` from
   GitHub releases, `nix hash file --type sha256 --sri` it, rewrites
   `release.nix`, prints the diff for manual review. No AppImage step.
 - Flake outputs: `packages` (source build + `-bin` from release.nix),
   `devShells.default` (rustc, cargo, rustfmt, clippy, pkg-config + wayland
-  runtime libs), `checks`, `apps.update-release`,
+  runtime libs), `checks`, `apps.update`, `apps.help`,
   `formatter = nixfmt-rfc-style`.
 - Release flow: tag `vX.Y.Z` on GitHub, publish the auto-generated source
-  tarball as a release, run `nix run .#update-release -- vX.Y.Z`, commit the
+  tarball as a release, run `nix run .#update -- hash`, commit the
   `release.nix` diff.
 
 ## 13. Shelljar-side change (separate, later)
