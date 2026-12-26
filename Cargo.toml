@@ -28,3 +28,18 @@ resvg = { version = "0.51", default-features = false }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# `cargo deb` metadata (used by .github/workflows/release.yml).
+# Wayland and EGL are loaded at runtime, so they are declared by hand;
+# `$auto` adds whatever the binary links against.
+[package.metadata.deb]
+maintainer = "y-jar <noreply@users.noreply.github.com>"
+section = "utils"
+priority = "optional"
+depends = "$auto, libwayland-client0, libegl1, libgl1, libxkbcommon0"
+extended-description = "A Wayland-native application launcher and overlay surface: grid or list of desktop applications, weighted fuzzy search, favorites, wallpaper-derived colors and a dmenu mode."
+assets = [
+  ["target/release/jarul", "usr/bin/", "755"],
+  ["README.md", "usr/share/doc/jarul/README.md", "644"],
+  ["LICENSE", "usr/share/doc/jarul/LICENSE", "644"],
+]

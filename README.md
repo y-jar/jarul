@@ -133,19 +133,32 @@ blocks take over (`src/pixelate.rs`).
 
 ## Releasing
 
-`jarul-bin` builds the source tarball of a git tag, so a release is just a
-pushed tag (plain versions like `0.1.2`, tag `v0.1.2`). After pushing the tag,
-refresh the hash the flake pins (flags go after the `--`):
+jarul is Linux and Wayland only. A release is a pushed `v*` tag (plain versions
+like `0.1.2`, tag `v0.1.2`; the tag must match `version` in `Cargo.toml`).
+
+1. Bump `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows,
+   commit and push.
+2. Tag and push: `git tag v0.1.2 && git push origin main v0.1.2`.
+3. The **Release** workflow (`.github/workflows/release.yml`) tests, builds and
+   attaches `jarul-<version>-x86_64.tar.gz`, `jarul-<version>-amd64.deb` and
+   `SHA256SUMS` to a **draft** release.
+4. Publish the draft on the Releases page (or `gh release edit v0.1.2 --draft=false`).
+5. Refresh the hash that `jarul-bin` pins, and commit and push it:
 
 ```sh
-nix run .#update-release -- --help
+nix run .#update-release -- --help    # flags go after the `--`
 nix run .#update-release              # newest v*.*.* tag on GitHub
 nix run .#update-release -- 0.1.2     # a specific version
 ```
 
 It rewrites only `nix/release.nix` (no commit, push or pull request). Review the
 diff, commit and push, and remote users of the flake get a matching hash. The
-hash is of the unpacked tree, which is what `fetchzip` verifies.
+hash is of the unpacked source tree, which is what `fetchzip` verifies. The
+`jarul-bin` package builds the tag's source, so step 5 does not need the
+published binaries: it only needs the tag.
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `clippy -D warnings`,
+`cargo test` and `nix flake check` on every push and pull request.
 
 ## Code map
 
