@@ -69,6 +69,8 @@
               curl
               nix
               coreutils
+              gnused
+              git
             ];
             text = builtins.readFile ./nix/update-release.sh;
           };

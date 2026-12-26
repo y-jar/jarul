@@ -14,8 +14,8 @@ in
 if release.hash == sentinel then
   pkgs.runCommand "jarul-bin-unreleased" { } ''
     echo "jarul-bin has no release hash yet." >&2
-    echo "After a release publishes its source tarball, run from the repo root:" >&2
-    echo "  nix run .#update-release -- v${release.version}" >&2
+    echo "After you push the v${release.version} tag, run from the repo root:" >&2
+    echo "  nix run .#update-release -- ${release.version}" >&2
     exit 1
   ''
 else

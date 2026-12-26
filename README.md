@@ -131,6 +131,22 @@ blocks take over (`src/pixelate.rs`).
   of alacritty, foot, kitty, wezterm, ghostty, konsole, gnome-terminal, xterm.
 * Mouse wheel and touchpad scrolling work; the scroll bar is draggable.
 
+## Releasing
+
+`jarul-bin` builds the source tarball of a git tag, so a release is just a
+pushed tag (plain versions like `0.1.2`, tag `v0.1.2`). After pushing the tag,
+refresh the hash the flake pins (flags go after the `--`):
+
+```sh
+nix run .#update-release -- --help
+nix run .#update-release              # newest v*.*.* tag on GitHub
+nix run .#update-release -- 0.1.2     # a specific version
+```
+
+It rewrites only `nix/release.nix` (no commit, push or pull request). Review the
+diff, commit and push, and remote users of the flake get a matching hash. The
+hash is of the unpacked tree, which is what `fetchzip` verifies.
+
 ## Code map
 
 | File | Role |
