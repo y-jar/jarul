@@ -17,6 +17,10 @@ cargo clippy --all-targets
 nix build .#jarul
 ```
 
+The flake has two package options: `jarul` (default, compiled from source) and
+`jarul-bin` (prebuilt `.deb` release patched for Nix, x86_64-linux only). On a
+small machine, skip the Rust build with `nix run github:y-jar/jarul#jarul-bin`.
+
 ## Usage
 
 ```sh
@@ -157,14 +161,13 @@ Then, as it prints:
 6. Refresh the hash that `jarul-bin` pins, then commit and push it:
 
 ```sh
-nix run .#update -- hash        # newest v*.*.* tag on GitHub (or: hash 0.1.2)
+nix run .#update -- hash        # latest published release (or: hash 0.1.2)
 git commit -am "nix: release hash v<version>" && git push origin main
 ```
 
-`update hash` rewrites only `nix/release.nix`. Remote users of the flake then
-get a matching hash. The hash is of the unpacked source tree, which is what
-`fetchzip` verifies. The `jarul-bin` package builds the tag's source, so this
-step does not need the published binaries: it only needs the tag.
+`update hash` downloads the published `.deb` and rewrites only
+`nix/release.nix`. Run it after step 5, since a draft release has no public
+download URL. Remote users of the flake then get a matching hash for `jarul-bin`.
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `clippy -D warnings`,
 `cargo test` and `nix flake check` on every push and pull request.

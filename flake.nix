@@ -47,6 +47,8 @@
         {
           inherit jarul;
           default = jarul;
+        }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           jarul-bin = import ./nix/binary.nix { inherit pkgs; };
         }
       );

@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
 # `nix run .#update -- hash [version]`
 #
-# Refresh nix/release.nix from a published jarul git tag, so the `jarul-bin`
-# package has a matching hash for remote users of the flake.
+# Refresh nix/release.nix from a published jarul GitHub release, so the
+# `jarul-bin` package has a matching hash for remote users of the flake.
 #
-# `jarul-bin` builds the source tarball of a tag (GitHub's auto-generated
-# `archive/refs/tags/vX.Y.Z.tar.gz`) with `fetchzip`, which hashes the
-# *unpacked* tree. This script computes the hash the same way
-# (`nix store prefetch-file --unpack`), so the two always agree.
-#
-# It only edits nix/release.nix: no commit, no push, no pull request. Review the
-# diff, then commit and push.
+# It downloads the release .deb, computes its SRI hash, and rewrites
+# nix/release.nix. It does not commit, push, tag or open a pull request: review
+# the diff, then commit and push.
 #
 set -euo pipefail
 
@@ -21,19 +17,18 @@ version_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 
 usage() {
   cat <<'USAGE'
-update hash: refresh nix/release.nix from a published jarul tag
+update hash: refresh nix/release.nix from a published jarul release
 
 usage: update hash [options] [VERSION]
 
   VERSION        version to use, digits and dots: 0.1.2 (the git tag is v0.1.2;
-                 default: the newest v*.*.* tag on GitHub)
+                 default: the latest published release)
   -v, --version  same as VERSION, as an option
-  -n, --dry-run  print what would be written; do not change any file
+  -n, --dry-run  print what would be written; do not change anything
   -h, --help     show this help
 
-Run it once the tag is pushed to GitHub. The hash is of the tag's source tree,
-so you do not need to wait for the release assets. Then review `git diff` and
-commit and push nix/release.nix.
+Run it once the release draft is published: a draft has no public download URL.
+Then review `git diff` and commit and push nix/release.nix.
 USAGE
 }
 
@@ -67,13 +62,13 @@ done
 
 [ -f flake.nix ] && [ -d nix ] || die "run this from the jarul repository root"
 
-# The highest v<digits.digits.digits> tag, by version order.
+# The newest published (non-draft) release, including prereleases.
 latest_version() {
   local found
-  found="$(curl -fsSL "https://api.github.com/repos/${repo}/tags?per_page=100" |
-    sed -n 's/.*"name": *"v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' |
+  found="$(curl -fsSL "https://api.github.com/repos/${repo}/releases?per_page=100" |
+    sed -n 's/.*"tag_name": *"v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' |
     sort -V | tail -n 1)"
-  [ -n "$found" ] || die "no v<major>.<minor>.<patch> tag found on github.com/${repo}; push a tag first"
+  [ -n "$found" ] || die "could not find a published release (is the draft published?)"
   echo "$found"
 }
 
@@ -81,18 +76,19 @@ latest_version() {
 [[ "$version" =~ $version_re ]] || die "'$version' is not a version like 0.1.2 (digits and dots only)"
 
 tag="v${version}"
-url="https://github.com/${repo}/archive/refs/tags/${tag}.tar.gz"
+url="https://github.com/${repo}/releases/download/${tag}/jarul-${version}-amd64.deb"
 
-echo "fetching ${url}"
-hash="$(nix store prefetch-file --unpack --json --hash-type sha256 "$url" 2>/dev/null |
-  sed -n 's/.*"hash": *"\([^"]*\)".*/\1/p')" ||
-  true
-[ -n "$hash" ] || die "could not fetch ${url}: is the tag ${tag} pushed to GitHub?"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+
+echo "downloading ${url}"
+curl -fsSL --retry 3 -o "$tmp" "$url" ||
+  die "download failed: is ${tag} published (not a draft) with jarul-${version}-amd64.deb attached?"
+
+hash="$(nix hash file --type sha256 --sri "$tmp")"
 
 new_contents="$(
   cat <<NIX
-{ lib }:
-
 {
   version = "${version}";
   url = "${url}";

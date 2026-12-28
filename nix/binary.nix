@@ -1,8 +1,7 @@
 { pkgs }:
 
 let
-  release = import ./release.nix { inherit (pkgs) lib; };
-  sentinel = pkgs.lib.fakeHash;
+  release = import ./release.nix;
   runtimeLibs = with pkgs; [
     libGL
     libxkbcommon
@@ -11,47 +10,41 @@ let
     freetype
   ];
 in
-if release.hash == sentinel then
-  pkgs.runCommand "jarul-bin-unreleased" { } ''
-    echo "jarul-bin has no release hash yet." >&2
-    echo "After you push the release tag, run from the repo root:" >&2
-    echo "  nix run .#update -- hash" >&2
-    echo "(see: nix run .#help)" >&2
-    exit 1
-  ''
-else
-  let
-    src = pkgs.fetchzip {
-      url = release.url;
-      hash = release.hash;
-    };
-  in
-  pkgs.rustPlatform.buildRustPackage {
-    pname = "jarul-bin";
-    version = release.version;
+pkgs.stdenv.mkDerivation {
+  pname = "jarul-bin";
+  version = release.version;
 
-    inherit src;
+  src = pkgs.fetchurl {
+    inherit (release) url hash;
+  };
 
-    cargoLock.lockFile = "${src}/Cargo.lock";
+  nativeBuildInputs = with pkgs; [
+    dpkg
+    autoPatchelfHook
+    makeWrapper
+  ];
 
-    nativeBuildInputs = with pkgs; [
-      pkg-config
-      makeWrapper
-    ];
+  buildInputs = runtimeLibs ++ [ pkgs.stdenv.cc.cc.lib ];
 
-    buildInputs = runtimeLibs;
+  unpackPhase = ''
+    runHook preUnpack
+    dpkg-deb -x $src .
+    runHook postUnpack
+  '';
 
-    doCheck = false;
+  installPhase = ''
+    runHook preInstall
+    mkdir -p $out
+    cp -r usr/. $out/
+    wrapProgram $out/bin/jarul \
+      --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
+    runHook postInstall
+  '';
 
-    postFixup = ''
-      wrapProgram $out/bin/jarul \
-        --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
-    '';
-
-    meta = with pkgs.lib; {
-      description = "A Wayland-native application launcher and overlay surface";
-      license = licenses.mit;
-      mainProgram = "jarul";
-      platforms = platforms.linux;
-    };
-  }
+  meta = with pkgs.lib; {
+    description = "A Wayland-native application launcher and overlay surface";
+    license = licenses.mit;
+    mainProgram = "jarul";
+    platforms = platforms.linux;
+  };
+}
