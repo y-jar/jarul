@@ -1,30 +1,23 @@
-//! Wayland layer-shell overlay: window, EGL context, egui frame loop, input.
+//! Wayland layer-shell overlay: window, wl_shm buffers, egui frame loop, input.
 //!
 //! This is the only file that talks to Wayland. UI code implements [`Ui`] and
-//! never sees a Wayland type.
+//! never sees a Wayland type. Frames are rendered by the software rasterizer
+//! into shared-memory buffers and committed to the compositor.
 
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::num::NonZeroU32;
-use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::blur::CompositorBlur;
 use crate::pixelate::{self, Pixelate};
+use crate::raster::{self, Target};
+use crate::textures::TextureStore;
 use calloop::ping::{make_ping, Ping};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
-use egui_glow::glow;
-use glutin::config::{Config, ConfigTemplateBuilder};
-use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
-use glutin::display::{Display, DisplayApiPreference};
-use glutin::prelude::*;
-use glutin::surface::{Surface, SurfaceAttributesBuilder, WindowSurface};
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
-};
 use sctk::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use sctk::delegate_registry;
 use sctk::dispatch2::Dispatch2;
@@ -44,15 +37,15 @@ use sctk::shell::wlr_layer::{
     LayerSurfaceConfigure,
 };
 use sctk::shell::WaylandSurface;
+use sctk::shm::slot::{Buffer, SlotPool};
+use sctk::shm::{Shm, ShmHandler};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 /// Initial surface size in logical pixels.
 const DEFAULT_WIDTH: u32 = 720;
 const DEFAULT_HEIGHT: u32 = 520;
-/// Largest texture egui may allocate.
-const MAX_TEXTURE_SIDE: usize = 2048;
 /// How long a keyboard-focus loss may last before the launcher closes.
 ///
 /// Some compositors (mango included) briefly move keyboard focus away from a
@@ -60,6 +53,8 @@ const MAX_TEXTURE_SIDE: usize = 2048;
 /// "focus lost" made every click close the launcher before the click was even
 /// delivered. A real click-away never gets focus back, so it still closes.
 const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(120);
+/// Cap repaint rate to ~60 Hz; scrolling at 144 Hz burns CPU for little gain.
+const MIN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Linux evdev button codes as reported by `wl_pointer`.
 const BTN_LEFT: u32 = 0x110;
@@ -116,6 +111,17 @@ fn scroll_delta(absolute: f64, is_wheel: bool, wheel_speed: f32) -> f32 {
     -(absolute as f32) * scale
 }
 
+/// Converts an egui rectangle to the surface-local logical cursor rectangle
+/// expected by `zwp_text_input_v3.set_cursor_rectangle`.
+fn cursor_rectangle(rect: egui::Rect) -> (i32, i32, i32, i32) {
+    (
+        rect.min.x.round() as i32,
+        rect.min.y.round() as i32,
+        rect.width().round() as i32,
+        rect.height().round() as i32,
+    )
+}
+
 /// Opens the overlay, runs `app` until it closes and returns the exit code.
 pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
@@ -125,6 +131,7 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     let compositor =
         CompositorState::bind(&globals, &qh).map_err(|e| format!("compositor: {e}"))?;
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell: {e}"))?;
+    let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm: {e}"))?;
     let surface = compositor.create_surface(&qh);
     let layer =
         layer_shell.create_layer_surface(&qh, surface.clone(), Layer::Overlay, Some("jarul"), None);
@@ -170,15 +177,19 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
         logical_size: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
         scale: 1.0,
         configured: false,
-        display: None,
-        config: None,
-        egl_surface: None,
-        context: None,
-        painter: None,
+        shm,
+        pool: None,
+        buffers: Vec::new(),
+        buffer_size: None,
+        texture_store: TextureStore::new(),
         egui_ctx,
         events: VecDeque::new(),
         modifiers: Modifiers::default(),
         dirty: false,
+        pacing: FramePacing::default(),
+        last_present: None,
+        throttle_pending: false,
+        close_animation: None,
         exit_code: 0,
         start: Instant::now(),
         loop_signal,
@@ -195,7 +206,7 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
         .insert_source(wayland_source, |_, queue, state| {
             let result = queue.dispatch_pending(state);
             if state.dirty {
-                state.draw();
+                state.request_redraw();
             }
             result
         })
@@ -204,20 +215,63 @@ pub fn run(app: impl Ui + 'static) -> Result<i32, String> {
     event_loop
         .handle()
         .insert_source(ping_source, |_, _, state| {
-            state.dirty = true;
-            state.draw();
+            state.request_redraw();
         })
         .map_err(|e| format!("insert ping source: {e}"))?;
 
     let repaint_ping = state.ping.clone();
-    state.egui_ctx.set_request_repaint_callback(move |_info| {
-        repaint_ping.ping();
+    let repaint_generation = Arc::new(AtomicU64::new(0));
+    state.egui_ctx.set_request_repaint_callback(move |info| {
+        let generation = repaint_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if info.delay.is_zero() {
+            repaint_ping.ping();
+        } else {
+            let ping = repaint_ping.clone();
+            let generation_check = repaint_generation.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(info.delay);
+                if generation_check.load(Ordering::Relaxed) == generation {
+                    ping.ping();
+                }
+            });
+        }
     });
 
     event_loop
         .run(None, &mut state, |_| {})
         .map_err(|e| format!("event loop: {e}"))?;
     Ok(state.exit_code)
+}
+
+/// Tracks whether a compositor frame callback is outstanding, so we never
+/// commit more than one frame per compositor refresh.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FramePacing {
+    frame_pending: bool,
+}
+
+impl FramePacing {
+    /// True when it is safe to commit now (no frame callback outstanding).
+    fn may_commit(&self) -> bool {
+        !self.frame_pending
+    }
+
+    /// Call immediately after committing a frame and registering a frame
+    /// callback.
+    fn committed(&mut self) {
+        self.frame_pending = true;
+    }
+
+    /// Call at the top of the frame-callback handler, unconditionally.
+    fn frame_done(&mut self) {
+        self.frame_pending = false;
+    }
+}
+
+/// In-flight CPU pixelate-out animation.
+struct CloseAnimation {
+    snapshot: Pixelate,
+    next_level: usize,
 }
 
 /// All window state shared by the Wayland callbacks and the render loop.
@@ -242,15 +296,22 @@ struct State {
     logical_size: (u32, u32),
     scale: f64,
     configured: bool,
-    display: Option<Display>,
-    config: Option<Config>,
-    egl_surface: Option<Surface<WindowSurface>>,
-    context: Option<PossiblyCurrentContext>,
-    painter: Option<egui_glow::Painter>,
+    shm: Shm,
+    /// Growing shm pool shared by both buffers.
+    pool: Option<SlotPool>,
+    /// Two reusable buffers; each is active until the compositor releases it.
+    buffers: Vec<Buffer>,
+    /// Physical `(width, height)` of the current buffers.
+    buffer_size: Option<(u32, u32)>,
+    texture_store: TextureStore,
     egui_ctx: egui::Context,
     events: VecDeque<egui::Event>,
     modifiers: Modifiers,
     dirty: bool,
+    pacing: FramePacing,
+    last_present: Option<Instant>,
+    throttle_pending: bool,
+    close_animation: Option<CloseAnimation>,
     exit_code: i32,
     start: Instant,
     loop_signal: LoopSignal,
@@ -263,92 +324,257 @@ struct State {
     app: Box<dyn Ui>,
 }
 
-/// Wraps the connection's `wl_display` pointer for EGL.
-fn raw_display_handle(conn: &Connection) -> Result<RawDisplayHandle, String> {
-    let ptr = NonNull::new(conn.display().id().as_ptr() as *mut c_void)
-        .ok_or_else(|| "wl_display pointer is null".to_owned())?;
-    Ok(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr)))
-}
-
-/// Wraps a `wl_surface` pointer for EGL.
-fn raw_window_handle(surface: &wl_surface::WlSurface) -> Result<RawWindowHandle, String> {
-    let ptr = NonNull::new(surface.id().as_ptr() as *mut c_void)
-        .ok_or_else(|| "wl_surface pointer is null".to_owned())?;
-    Ok(RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr)))
+/// Physical buffer dimensions and stride for a logical surface size.
+fn buffer_layout(logical_size: (u32, u32), scale: f64) -> Result<(i32, i32, i32), String> {
+    let to_pixels = |logical: u32| -> Result<i32, String> {
+        let pixels = ((f64::from(logical) * scale) as u32).max(1);
+        i32::try_from(pixels).map_err(|_| format!("surface dimension {pixels} exceeds i32"))
+    };
+    let width = to_pixels(logical_size.0)?;
+    let height = to_pixels(logical_size.1)?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "buffer stride overflow".to_owned())?;
+    Ok((width, height, stride))
 }
 
 impl State {
-    /// Surface size in physical pixels (never zero).
-    fn pixel_size(&self) -> (NonZeroU32, NonZeroU32) {
-        let (w, h) = self.logical_size;
-        let to_pixels = |logical: u32| {
-            let pixels = ((f64::from(logical) * self.scale) as u32).max(1);
-            NonZeroU32::new(pixels).unwrap_or(NonZeroU32::MIN)
-        };
-        (to_pixels(w), to_pixels(h))
-    }
-
-    fn init_egl(&mut self) -> Result<(), String> {
-        let raw_display = raw_display_handle(&self.conn)?;
-        let display = unsafe { Display::new(raw_display, DisplayApiPreference::Egl) }
-            .map_err(|e| format!("EGL display: {e}"))?;
-
-        let template = ConfigTemplateBuilder::new()
-            .with_alpha_size(8)
-            .with_transparency(true)
-            .build();
-        let config = unsafe { display.find_configs(template) }
-            .map_err(|e| format!("EGL configs: {e}"))?
-            .next()
-            .ok_or_else(|| "no EGL config".to_owned())?;
-
-        let raw_window = raw_window_handle(&self.surface)?;
-        let (pw, ph) = self.pixel_size();
-        let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_window, pw, ph);
-        let egl_surface = unsafe { display.create_window_surface(&config, &attrs) }
-            .map_err(|e| format!("EGL surface: {e}"))?;
-
-        let ctx_attrs = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
-            .build(Some(raw_window));
-        let not_current = unsafe { display.create_context(&config, &ctx_attrs) }
-            .map_err(|e| format!("EGL context: {e}"))?;
-        let context = not_current
-            .make_current(&egl_surface)
-            .map_err(|e| format!("EGL make current: {e}"))?;
-
-        let glow_context = unsafe {
-            glow::Context::from_loader_function_cstr(|name| display.get_proc_address(name))
-        };
-        let painter = egui_glow::Painter::new(Arc::new(glow_context), "", None, false)
-            .map_err(|e| format!("egui painter: {e}"))?;
-
-        self.display = Some(display);
-        self.config = Some(config);
-        self.egl_surface = Some(egl_surface);
-        self.context = Some(context);
-        self.painter = Some(painter);
+    /// Allocates or replaces the two shm buffers when the physical size
+    /// changes. The pool only grows; old buffers are destroyed by sctk after
+    /// the compositor releases them.
+    fn ensure_buffers(&mut self) -> Result<(), String> {
+        let (width, height, stride) = buffer_layout(self.logical_size, self.scale)?;
+        let size = (width as u32, height as u32);
+        if self.buffer_size == Some(size) && self.buffers.len() == 2 {
+            return Ok(());
+        }
+        if !self.shm.formats().contains(&wl_shm::Format::Argb8888) {
+            return Err("compositor does not advertise wl_shm ARGB8888".to_owned());
+        }
+        let len = (height as usize)
+            .checked_mul(stride as usize)
+            .ok_or_else(|| "buffer size overflow".to_owned())?;
+        if self.pool.is_none() {
+            // Two buffers fit without growing the pool in the common case.
+            let capacity = len
+                .checked_mul(2)
+                .ok_or_else(|| "buffer pool size overflow".to_owned())?;
+            let shm = &self.shm;
+            self.pool = Some(SlotPool::new(capacity, shm).map_err(|e| format!("shm pool: {e}"))?);
+        }
+        let pool = self.pool.as_mut().expect("pool was just created");
+        self.buffers.clear();
+        for _ in 0..2 {
+            let buffer = pool
+                .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
+                .map(|(buffer, _canvas)| buffer)
+                .map_err(|e| format!("shm buffer: {e}"))?;
+            self.buffers.push(buffer);
+        }
+        self.buffer_size = Some(size);
         Ok(())
     }
 
-    fn resize_egl(&mut self) {
-        let (Some(egl_surface), Some(context)) = (&self.egl_surface, &self.context) else {
-            return;
-        };
-        let (pw, ph) = self.pixel_size();
-        egl_surface.resize(context, pw, ph);
+    /// Index of a buffer the compositor is not currently reading.
+    fn free_buffer_index(&self) -> Option<usize> {
+        self.buffers
+            .iter()
+            .position(|buffer| !buffer.slot().has_active_buffers())
     }
 
+    /// Request a redraw. Draws immediately only when no frame callback is
+    /// outstanding (idle kickstart); otherwise leaves `dirty` set for the next
+    /// frame callback, which is the vsync-paced commit point.
+    fn request_redraw(&mut self) {
+        self.dirty = true;
+        if self.pacing.may_commit() {
+            self.draw();
+        }
+    }
+
+    /// Renders one frame into a free shm buffer and commits it.
+    ///
+    /// If both buffers are still held by the compositor, `dirty` stays set and
+    /// the next buffer release or frame callback retries the draw.
     fn draw(&mut self) {
-        self.dirty = false;
-
-        let (pw, ph) = self.pixel_size();
-        let size_px = [pw.get(), ph.get()];
-
-        let (Some(painter), Some(context)) = (&mut self.painter, &self.context) else {
+        if !self.configured || self.close_animation.is_some() {
+            return;
+        }
+        if let Some(last) = self.last_present {
+            let elapsed = last.elapsed();
+            if elapsed < MIN_FRAME_INTERVAL {
+                if !self.throttle_pending {
+                    self.throttle_pending = true;
+                    let timer = Timer::from_duration(MIN_FRAME_INTERVAL - elapsed);
+                    let _ = self.loop_handle.insert_source(timer, |_, _, state| {
+                        state.throttle_pending = false;
+                        state.request_redraw();
+                        TimeoutAction::Drop
+                    });
+                }
+                return;
+            }
+        }
+        if let Err(err) = self.ensure_buffers() {
+            self.fail(&err);
+            return;
+        }
+        let Some(buffer_index) = self.free_buffer_index() else {
             return;
         };
+        let (width, height, stride) = match buffer_layout(self.logical_size, self.scale) {
+            Ok(layout) => layout,
+            Err(err) => {
+                self.fail(&err);
+                return;
+            }
+        };
 
+        let mut ctl = Control::default();
+        let (primitives, textures_delta) = self.render_egui(&mut ctl);
+        if let Err(err) = self.texture_store.apply_set(&textures_delta) {
+            eprintln!("jarul: {err}");
+        }
+
+        let close_snapshot = {
+            let pool = self.pool.as_mut().expect("ensure_buffers created the pool");
+            let canvas = self.buffers[buffer_index]
+                .canvas(pool)
+                .expect("selected buffer must be free");
+            canvas.fill(0);
+            let mut target = Target {
+                pixels: canvas,
+                width: width as usize,
+                height: height as usize,
+                stride: stride as usize,
+            };
+            raster::paint(
+                &mut target,
+                &primitives,
+                self.texture_store.textures(),
+                self.scale as f32,
+            );
+            if ctl.should_close && self.app.wants_close_animation() {
+                Some(Pixelate::capture(&target))
+            } else {
+                None
+            }
+        };
+        self.texture_store.apply_free(&textures_delta);
+
+        if let Err(err) = self.buffers[buffer_index].attach_to(&self.surface) {
+            self.fail(&format!("shm attach: {err}"));
+            return;
+        }
+        self.surface.damage_buffer(0, 0, width, height);
+        self.surface
+            .frame(&self.qh, FrameCallbackData(self.surface.clone()));
+        self.layer.commit();
+        self.pacing.committed();
+        self.last_present = Some(Instant::now());
+        self.dirty = false;
+
+        if ctl.should_close {
+            self.exit_code = ctl
+                .exit_code
+                .unwrap_or_else(|| self.app.exit_code_on_close());
+            if let Some(snapshot) = close_snapshot {
+                self.start_close_animation(snapshot);
+            } else {
+                self.loop_signal.stop();
+            }
+        }
+    }
+
+    fn start_close_animation(&mut self, snapshot: Pixelate) {
+        self.close_animation = Some(CloseAnimation {
+            snapshot,
+            next_level: 0,
+        });
+        self.advance_close_animation();
+    }
+
+    fn schedule_close_animation_tick(&self, delay: Duration) {
+        let timer = Timer::from_duration(delay);
+        let _ = self.loop_handle.insert_source(timer, |_, _, state| {
+            state.advance_close_animation();
+            TimeoutAction::Drop
+        });
+    }
+
+    /// Draws the next mosaic level into a free buffer; retries briefly when
+    /// both buffers are still held by the compositor.
+    fn advance_close_animation(&mut self) {
+        let Some(next_level) = self.close_animation.as_ref().map(|a| a.next_level) else {
+            return;
+        };
+        if next_level >= pixelate::LEVELS.len() {
+            self.close_animation = None;
+            self.loop_signal.stop();
+            return;
+        }
+        if let Err(err) = self.ensure_buffers() {
+            self.fail(&err);
+            return;
+        }
+        let Some(buffer_index) = self.free_buffer_index() else {
+            self.schedule_close_animation_tick(Duration::from_millis(1));
+            return;
+        };
+        let (width, height, stride) = match buffer_layout(self.logical_size, self.scale) {
+            Ok(layout) => layout,
+            Err(err) => {
+                self.fail(&err);
+                return;
+            }
+        };
+        let level = pixelate::LEVELS[next_level];
+        {
+            let State {
+                close_animation,
+                pool,
+                buffers,
+                ..
+            } = self;
+            let snapshot = &close_animation
+                .as_ref()
+                .expect("animation checked above")
+                .snapshot;
+            let pool = pool.as_mut().expect("ensure_buffers created the pool");
+            let canvas = buffers[buffer_index]
+                .canvas(pool)
+                .expect("selected buffer must be free");
+            let mut target = Target {
+                pixels: canvas,
+                width: width as usize,
+                height: height as usize,
+                stride: stride as usize,
+            };
+            snapshot.draw_level(level, &mut target);
+        }
+        if let Err(err) = self.buffers[buffer_index].attach_to(&self.surface) {
+            self.fail(&format!("shm attach: {err}"));
+            return;
+        }
+        self.surface.damage_buffer(0, 0, width, height);
+        self.surface
+            .frame(&self.qh, FrameCallbackData(self.surface.clone()));
+        self.layer.commit();
+        self.pacing.committed();
+        if let Some(animation) = self.close_animation.as_mut() {
+            animation.next_level += 1;
+        }
+        // Hold each level (including the final one) for one STEP; the next
+        // tick stops the loop once next_level reaches LEVELS.len().
+        self.schedule_close_animation_tick(pixelate::STEP);
+    }
+
+    /// Runs one egui pass and returns tessellated primitives and texture
+    /// changes for the renderer.
+    fn render_egui(
+        &mut self,
+        ctl: &mut Control,
+    ) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
         let (w, h) = self.logical_size;
         let ppp = self.scale as f32;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
@@ -362,77 +588,30 @@ impl State {
             viewport_id: egui::ViewportId::ROOT,
             viewports,
             screen_rect: Some(screen),
-            max_texture_side: Some(MAX_TEXTURE_SIDE),
             time: Some(self.start.elapsed().as_secs_f64()),
             events: self.events.drain(..).collect(),
             ..Default::default()
         };
 
-        let mut ctl = Control::default();
         self.egui_ctx.begin_pass(raw_input);
-        self.app.update(&self.egui_ctx, &mut ctl);
+        self.app.update(&self.egui_ctx, ctl);
         let output = self.egui_ctx.end_pass();
-
         if let Some(rect) = ctl.cursor_rect {
             if let Some(text_input) = &self.text_input {
-                text_input.set_cursor_rectangle(
-                    rect.min.x.round() as i32,
-                    rect.min.y.round() as i32,
-                    (rect.width() * ppp).round() as i32,
-                    (rect.height() * ppp).round() as i32,
-                );
+                let (x, y, width, height) = cursor_rectangle(rect);
+                text_input.set_cursor_rectangle(x, y, width, height);
                 text_input.commit();
             }
         }
-
         let primitives = self.egui_ctx.tessellate(output.shapes, ppp);
-        painter.clear(size_px, [0.0, 0.0, 0.0, 0.0]);
-        painter.paint_and_update_textures(size_px, ppp, &primitives, &output.textures_delta);
-
-        // On the closing frame, keep a copy of what was just painted for the
-        // pixelate-out animation (must happen before the buffer swap).
-        let snapshot = (ctl.should_close && self.app.wants_close_animation())
-            .then(|| Pixelate::capture(painter.gl().clone(), pw.get() as i32, ph.get() as i32))
-            .flatten();
-
-        let _ = self.egl_surface.as_ref().map(|s| s.swap_buffers(context));
-
-        self.surface
-            .damage_buffer(0, 0, pw.get() as i32, ph.get() as i32);
-        self.surface
-            .frame(&self.qh, FrameCallbackData(self.surface.clone()));
-        self.layer.commit();
-
-        if ctl.should_close {
-            self.exit_code = ctl
-                .exit_code
-                .unwrap_or_else(|| self.app.exit_code_on_close());
-            if let Some(snapshot) = snapshot {
-                self.play_close_animation(snapshot);
-            }
-            self.loop_signal.stop();
-        }
+        (primitives, output.textures_delta)
     }
 
-    /// Replays the last frame as growing pixel blocks, then returns.
-    ///
-    /// Runs synchronously (about 200 ms): the launcher is closing anyway, so
-    /// there is no input to serve, and a plain loop keeps the code simple.
-    fn play_close_animation(&mut self, mut snapshot: Pixelate) {
-        let (pw, ph) = self.pixel_size();
-        let (Some(context), Some(egl_surface)) = (&self.context, &self.egl_surface) else {
-            return;
-        };
-        let started = Instant::now();
-        while let Some(level) = pixelate::level_at(started.elapsed()) {
-            snapshot.draw_level(level);
-            let _ = egl_surface.swap_buffers(context);
-            self.surface
-                .damage_buffer(0, 0, pw.get() as i32, ph.get() as i32);
-            self.layer.commit();
-            let _ = self.conn.flush();
-            std::thread::sleep(pixelate::STEP);
-        }
+    /// Logs a fatal rendering/surface error and stops the event loop.
+    fn fail(&mut self, message: &str) {
+        eprintln!("jarul: {message}");
+        self.exit_code = 1;
+        self.loop_signal.stop();
     }
 
     /// Closes after [`FOCUS_LOSS_GRACE`] unless keyboard focus comes back.
@@ -591,7 +770,7 @@ impl CompositorHandler for State {
         let factor = new_factor as f64;
         if (self.scale - factor).abs() > f64::EPSILON {
             self.scale = factor;
-            self.resize_egl();
+            self.surface.set_buffer_scale(new_factor.max(1));
             self.dirty = true;
         }
     }
@@ -612,7 +791,8 @@ impl CompositorHandler for State {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if self.dirty {
+        self.pacing.frame_done();
+        if self.dirty && self.close_animation.is_none() {
             self.draw();
         }
     }
@@ -688,16 +868,10 @@ impl LayerShellHandler for State {
 
         if !self.configured {
             self.configured = true;
-            if let Err(err) = self.init_egl() {
-                eprintln!("jarul: {err}");
-                self.exit_code = 1;
-                self.loop_signal.stop();
-                return;
-            }
-            self.dirty = true;
-            self.draw();
+            self.surface.set_buffer_scale(self.scale.max(1.0) as i32);
+            self.request_redraw();
         } else {
-            self.resize_egl();
+            // A resize is picked up by ensure_buffers on the next draw.
             self.dirty = true;
         }
     }
@@ -901,6 +1075,12 @@ impl PointerHandler for State {
     }
 }
 
+impl ShmHandler for State {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
 delegate_registry!(State);
 
 impl ProvidesRegistryState for State {
@@ -914,7 +1094,39 @@ sctk::delegate_dispatch2!(State);
 
 #[cfg(test)]
 mod tests {
-    use super::{printable_text, scroll_delta};
+    use super::{buffer_layout, cursor_rectangle, printable_text, scroll_delta, FramePacing};
+
+    #[test]
+    fn frame_pacing_allows_one_outstanding_commit() {
+        let mut pacing = FramePacing::default();
+        assert!(pacing.may_commit());
+        pacing.committed();
+        assert!(!pacing.may_commit());
+        pacing.frame_done();
+        assert!(pacing.may_commit());
+    }
+
+    #[test]
+    fn frame_done_always_clears_pending() {
+        let mut pacing = FramePacing::default();
+        pacing.committed();
+        pacing.frame_done();
+        pacing.frame_done();
+        assert!(pacing.may_commit());
+    }
+
+    #[test]
+    fn buffer_layout_scales_logical_size_to_physical_pixels() {
+        assert_eq!(buffer_layout((720, 520), 1.0), Ok((720, 520, 2880)));
+        assert_eq!(buffer_layout((720, 520), 2.0), Ok((1440, 1040, 5760)));
+        assert_eq!(buffer_layout((1, 1), 1.0), Ok((1, 1, 4)));
+    }
+
+    #[test]
+    fn cursor_rectangle_uses_surface_local_logical_units() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.4, 20.6), egui::vec2(100.2, 34.0));
+        assert_eq!(cursor_rectangle(rect), (10, 21, 100, 34));
+    }
 
     #[test]
     fn wheel_scroll_is_scaled_and_flipped() {

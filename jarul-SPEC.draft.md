@@ -1,6 +1,8 @@
 # jarul Specification (DRAFT v0)
 
-Status: draft for review. Not yet a repo. Nothing here is committed anywhere.
+Status: draft, reconciled to the code and `plan.md` (2026-10-20).
+Repo: `~/kilnjar/reposjar/jarul`. Planned post-v1 features: section 15.
+Implementation plan: `plan.md`.
 
 ## 1. Purpose
 
@@ -38,8 +40,10 @@ using the jarwalls release mechanics.
   - Grid: fixed columns (`grid-columns`, default 5), icon + name per cell.
   - List: single column, icon + name + generic name, mirrors the old
     shelljar launcher visually.
-- Pinned apps rendered as a strip above the results in main mode, in both
-  layouts. Pins are order-preserving (append on pin, remove on unpin).
+- Pinned apps (`favorites` in code) come first in the result order and are
+  drawn with a star badge inline with the results in v1. Pins are
+  order-preserving (append on pin, remove on unpin). The dedicated favorites
+  strip and drag-to-reorder are the decided post-v1 UI; see section 15.
 - Keyboard-first: type to filter, arrows/Home/End to move, Enter to launch,
   Esc to close. Optional vim bindings behind `vim-bindings = true`
   (section 11): j/k move down/up, h/l move left/right, g/G jump first/last.
@@ -138,10 +142,12 @@ usage_boost(n) = min(n, 20) * 0.005       // capped, max 0.1, below the
                                           // weakest field weight (0.2)
 ```
 
-Empty query: no scoring. Entries sort alphabetically by name, with the
-pinned strip separate (section 7) and excluded from the results list.
+Empty query: no scoring. Entries sort alphabetically by name, with favorites
+first (section 3). Favored entries are shown inline with a star badge in v1;
+the dedicated favorites strip is post-v1 (section 15).
 
-Result cap: top `result-limit` entries (config key, default 50).
+Result cap: top `result-limit` entries (config key, default 50) for a search
+query. An empty query shows the full alphabetical/favorites list.
 
 ## 7. State and files
 
@@ -150,10 +156,11 @@ Result cap: top `result-limit` entries (config key, default 50).
 | `~/.local/state/jarul/pins.toml` | pinned desktop-entry ids, ordered | state |
 | `~/.local/state/jarul/usage.toml` | id -> launch count | state |
 | `~/.cache/jarul/palette-cache.json` | derived palette + source key | cache |
-| `~/.cache/jarul/icons/` | decoded/scaled app icons | cache |
 
 Usage counts live in state, not cache: they are behavioral history, not
 regenerable data. Caches are deletable at any time with no data loss.
+Icons are decoded per run from the icon theme; there is no on-disk icon cache
+(an earlier draft listed one; the code never wrote it).
 
 ## 8. Palette
 
@@ -161,7 +168,8 @@ Source: resolved by an auto-detect chain on startup, in order:
 
 1. `wallpaper-path` from `config.toml` (section 11), if set and the file
    exists.
-2. `swww query`, if `swww` is on PATH and reports a current image.
+2. `awww query`, or its older name `swww query`, if the daemon is on PATH and
+   reports a current image.
 3. The first existing image path from `hyprpaper.conf`
    (`~/.config/hypr/hyprpaper.conf`, `preload`/`wallpaper` lines).
 4. `~/.cache/shelljar/current-wall`, last compat candidate only: jarul works
@@ -172,11 +180,14 @@ The first candidate whose file exists wins; if it exists but fails to decode,
 jarul uses the static fallback (it does not continue down the chain).
 
 - On startup: stat the wallpaper file. Compute a cache key of
-  `path + mtime + size`. If `palette-cache.json` holds a matching key, load
-  the palette from it. Otherwise recompute: decode the image
-  (`image` crate), run an in-repo median-cut quantizer (~100 lines, no color
-  library dependency), derive surface/text/accent colors in the tonal-spot
-  spirit (dark surfaces, one saturated accent), write the cache.
+  `path + mtime + size` (mtime includes subsecond precision). If
+  `palette-cache.json` holds a matching key, load the palette from it.
+  Otherwise recompute: decode the image (`image` crate), run the in-repo
+  dominant-hue pass (no color library dependency): pixels convert to OKLab,
+  dark/light/grey pixels are ignored, the rest fall into 30-degree hue buckets,
+  the winning bucket's weighted average lightness and chroma give the accent
+  hue, and dark low-chroma surfaces are tinted from it (tonal-spot spirit).
+  Write the cache.
 - Fallback: if the wallpaper file is missing, the image fails to decode, or
   quantization fails, use a static built-in dark palette (donor: jarwalls'
   `src/theme.rs` set). jarul must always start instantly and never error on
@@ -187,7 +198,8 @@ jarul uses the static fallback (it does not continue down the chain).
   radius, accent strokes. Backdrop blur: compositor protocols
   (`ext-background-effect-v1`, `org_kde_kwin_blur`) or compositor layer rules
   matching namespace `jarul`. Closing plays a short pixelate-out animation.
-  See README. Config keys: `opacity`, `blur` (bool), `close-animation` (bool).
+  See README. Config keys: `opacity`, `blur` (bool), `close-animation` (bool),
+  `scroll-speed` (float, mouse wheel multiplier).
 
 ## 9. dmenu mode (`jarul --dmenu`)
 
@@ -230,6 +242,7 @@ opacity = 0.82
 blur = true
 close-animation = true
 icon-theme = ""
+scroll-speed = 4.0       # mouse wheel multiplier, valid 0.1..20
 
 [weights]                # matcher field weights, valid 0.0..1.0 each
 name = 1.00
@@ -287,3 +300,24 @@ touched by this change.
   surfaces; may not work everywhere (section 10).
 - Usage boost is deliberately small; heavy users will not see dramatic
   reordering compared to shelljar's old `usage * 25` (section 6).
+
+## 15. Planned features (post-v1, decided)
+
+Decided after v1; implementation order and rationale in `plan.md`.
+
+- **Favorites strip + drag-to-reorder** (extends section 3). The dedicated
+  strip is the decided favorites UI. Reorder mode enters via the chord `x`
+  then `p`, normal mode only (insert mode types into the query); items
+  reorder by holding the left mouse button and dragging, or by keybinds in
+  reorder mode. `pins.toml` is already an ordered list, so reorder is a list
+  reorder plus the existing save. See plan.md section 6.1.
+- **Tab menus** (new mode). Tab while the searchbar is focused switches
+  between menus defined in `~/.config/jarul/menus/*.toml`: one menu per
+  file, each self-declaring its items, layout, inputs and outputs (all
+  optional, used if needed). v1 actions are a built-in registry: launch an
+  app id, set a config key, run an existing `:` command, open a submenu.
+  Shell actions are a later addition; the finalized design sketch is in
+  plan.md section 6.2 (background thread, full environment inheritance,
+  overlay closes while running, `on_output` = none | message | view, view
+  reusing the help-panel shape, no expect declarations).
+  See plan.md section 6.2.

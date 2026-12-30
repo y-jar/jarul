@@ -1,19 +1,16 @@
-//! The pixelate-out close animation.
+//! The CPU pixelate-out close animation.
 //!
-//! When the launcher closes, the last rendered frame is copied into a GL
-//! texture and replayed as ever-larger pixel blocks (a mosaic), then the
-//! window goes away. No shader is needed: the snapshot's mip chain already
-//! holds averaged, power-of-two downscales, and blitting a small mip level back
-//! onto the screen with `NEAREST` filtering produces exactly the blocky look.
+//! When the launcher closes, the final rendered frame is copied into an owned
+//! ARGB8888 buffer and replayed as ever-larger pixel blocks (a mosaic), then
+//! the window goes away. The animation runs entirely on the CPU: each level
+//! fills `2^level` blocks by nearest-neighbor sampling the block center.
 //!
-//! Lifecycle: [`Pixelate::capture`] right after the final frame is painted
-//! (before the buffer swap), then [`Pixelate::draw_level`] once per animation
-//! step.
+//! Lifecycle: [`Pixelate::capture`] right after the final frame is
+//! rasterized, then [`Pixelate::draw_level`] once per animation step.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use egui_glow::glow::{self, HasContext};
+use crate::raster::Target;
 
 /// Mip levels drawn in order: level `n` makes blocks of `2^n` pixels.
 /// Small blocks first, then bigger ones take over.
@@ -22,109 +19,69 @@ pub const LEVELS: [i32; 5] = [1, 2, 3, 4, 5];
 pub const STEP: Duration = Duration::from_millis(40);
 
 /// Which animation level to show `elapsed` after the animation started.
-/// `None` means the animation is over.
+/// `None` means the animation is over. Kept for the timing tests; the overlay
+/// drives levels by step index in the event loop.
+#[cfg(test)]
 pub fn level_at(elapsed: Duration) -> Option<i32> {
     let step = (elapsed.as_millis() / STEP.as_millis()) as usize;
     LEVELS.get(step).copied()
 }
 
-/// GL objects holding the snapshot of the last frame.
+/// CPU snapshot of the last rendered frame.
 pub struct Pixelate {
-    gl: Arc<glow::Context>,
-    texture: glow::Texture,
-    width: i32,
-    height: i32,
-    /// One framebuffer per mip level, created on first use.
-    level_framebuffers: Vec<Option<glow::Framebuffer>>,
+    width: usize,
+    height: usize,
+    stride: usize,
+    /// ARGB8888 little-endian bytes: `[B, G, R, A]`, premultiplied.
+    pixels: Vec<u8>,
 }
 
 impl Pixelate {
-    /// Copies the current back buffer (`width` by `height` pixels) into a
-    /// texture and builds its mip chain. Call before `swap_buffers`.
-    pub fn capture(gl: Arc<glow::Context>, width: i32, height: i32) -> Option<Pixelate> {
-        // SAFETY: plain GL calls on the context that is current on this thread.
-        unsafe {
-            let texture = gl.create_texture().ok()?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, 0, 0, width, height, 0);
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST_MIPMAP_NEAREST as i32,
-            );
-            gl.generate_mipmap(glow::TEXTURE_2D);
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            Some(Pixelate {
-                gl,
-                texture,
-                width,
-                height,
-                level_framebuffers: (0..=LEVELS.len() as i32 + 1).map(|_| None).collect(),
-            })
+    /// Copies the current target (`width` by `height` pixels) into a snapshot.
+    pub fn capture(target: &Target<'_>) -> Pixelate {
+        let len = target.stride * target.height;
+        Pixelate {
+            width: target.width,
+            height: target.height,
+            stride: target.stride,
+            pixels: target.pixels[..len].to_vec(),
         }
     }
 
-    /// Paints the snapshot as blocks of `2^level` pixels over the whole surface.
-    pub fn draw_level(&mut self, level: i32) {
-        let index = level.max(0) as usize;
-        let Some(slot) = self.level_framebuffers.get_mut(index) else {
+    /// Paints the snapshot as blocks of `2^level` pixels over the target.
+    pub fn draw_level(&self, level: i32, target: &mut Target<'_>) {
+        if target.width != self.width
+            || target.height != self.height
+            || target.pixels.len() < target.stride * target.height
+        {
             return;
-        };
-        let gl = &self.gl;
-        // SAFETY: plain GL calls on the context that is current on this thread.
-        unsafe {
-            let framebuffer = match slot {
-                Some(existing) => *existing,
-                None => {
-                    let Ok(created) = gl.create_framebuffer() else {
-                        return;
-                    };
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(created));
-                    gl.framebuffer_texture_2d(
-                        glow::READ_FRAMEBUFFER,
-                        glow::COLOR_ATTACHMENT0,
-                        glow::TEXTURE_2D,
-                        Some(self.texture),
-                        level,
-                    );
-                    *slot = Some(created);
-                    created
-                }
-            };
-            let level_width = (self.width >> level).max(1);
-            let level_height = (self.height >> level).max(1);
-
-            gl.disable(glow::SCISSOR_TEST);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.blit_framebuffer(
-                0,
-                0,
-                level_width,
-                level_height,
-                0,
-                0,
-                self.width,
-                self.height,
-                glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
-    }
-}
-
-impl Drop for Pixelate {
-    fn drop(&mut self) {
-        // SAFETY: deleting objects this struct created.
-        unsafe {
-            for framebuffer in self.level_framebuffers.iter().flatten() {
-                self.gl.delete_framebuffer(*framebuffer);
+        let block = 1usize << level.clamp(0, 16);
+        let mut y = 0;
+        while y < target.height {
+            let sample_y = (y + block / 2).min(self.height - 1);
+            let mut x = 0;
+            while x < target.width {
+                let sample_x = (x + block / 2).min(self.width - 1);
+                let source = sample_y * self.stride + sample_x * 4;
+                let pixel = [
+                    self.pixels[source],
+                    self.pixels[source + 1],
+                    self.pixels[source + 2],
+                    self.pixels[source + 3],
+                ];
+                let end_y = (y + block).min(target.height);
+                let end_x = (x + block).min(target.width);
+                for row in y..end_y {
+                    let row_offset = row * target.stride;
+                    for column in x..end_x {
+                        let offset = row_offset + column * 4;
+                        target.pixels[offset..offset + 4].copy_from_slice(&pixel);
+                    }
+                }
+                x += block;
             }
-            self.gl.delete_texture(self.texture);
+            y += block;
         }
     }
 }
@@ -132,6 +89,15 @@ impl Drop for Pixelate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_target(pixels: &mut [u8]) -> Target<'_> {
+        Target {
+            pixels,
+            width: 4,
+            height: 4,
+            stride: 16,
+        }
+    }
 
     #[test]
     fn levels_advance_with_time_and_then_end() {
@@ -144,5 +110,75 @@ mod tests {
     #[test]
     fn whole_animation_is_quick() {
         assert!(STEP * LEVELS.len() as u32 <= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn draw_level_fills_blocks_from_block_centers() {
+        let mut source_pixels = vec![0u8; 16 * 4];
+        for pixel in 0..16 {
+            let offset = pixel * 4;
+            source_pixels[offset] = (pixel * 4) as u8;
+            source_pixels[offset + 1] = (pixel * 4 + 1) as u8;
+            source_pixels[offset + 2] = (pixel * 4 + 2) as u8;
+            source_pixels[offset + 3] = 0xFF;
+        }
+        let snapshot = {
+            let source = sample_target(&mut source_pixels);
+            Pixelate::capture(&source)
+        };
+
+        let mut level_one = vec![0u8; 16 * 4];
+        {
+            let mut target = sample_target(&mut level_one);
+            snapshot.draw_level(1, &mut target);
+        }
+        for row in 0..4 {
+            for column in 0..4 {
+                let sample = (row / 2 * 2 + 1) * 4 + (column / 2 * 2 + 1);
+                let expected = [
+                    (sample * 4) as u8,
+                    (sample * 4 + 1) as u8,
+                    (sample * 4 + 2) as u8,
+                    0xFF,
+                ];
+                let offset = (row * 4 + column) * 4;
+                assert_eq!(
+                    &level_one[offset..offset + 4],
+                    &expected,
+                    "pixel ({column}, {row})"
+                );
+            }
+        }
+
+        let mut level_two = vec![0u8; 16 * 4];
+        {
+            let mut target = sample_target(&mut level_two);
+            snapshot.draw_level(2, &mut target);
+        }
+        // One 4x4 block samples the center pixel (2, 2), index 10.
+        let expected = [40, 41, 42, 0xFF];
+        assert!(level_two
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == expected));
+    }
+
+    #[test]
+    fn draw_level_ignores_a_mismatched_target_size() {
+        let mut source_pixels = vec![7u8; 16 * 4];
+        let snapshot = {
+            let source = sample_target(&mut source_pixels);
+            Pixelate::capture(&source)
+        };
+        let mut small = vec![0u8; 2 * 2 * 4];
+        let mut target = Target {
+            pixels: &mut small,
+            width: 2,
+            height: 2,
+            stride: 8,
+        };
+        snapshot.draw_level(1, &mut target);
+        assert_eq!(small, vec![0u8; 2 * 2 * 4]);
     }
 }

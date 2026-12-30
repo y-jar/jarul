@@ -64,6 +64,29 @@ impl Dmenu {
         dmenu
     }
 
+    /// Constructs dmenu from fixed data for deterministic render tests.
+    #[cfg(test)]
+    pub(crate) fn fixture(options: Vec<String>, config: Config, theme: Theme) -> Dmenu {
+        let mut dmenu = Dmenu {
+            options,
+            scorer: Scorer::new(Weights::default()),
+            theme,
+            vim: Vim::new(config.vim_bindings),
+            blur: config.blur,
+            close_animation: config.close_animation,
+            scroll_speed: config.scroll_speed,
+            query: String::new(),
+            last_query: String::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            scroll_to_selection: false,
+            themed: false,
+            focus_search: true,
+        };
+        dmenu.refresh();
+        dmenu
+    }
+
     /// Rebuilds `filtered` from the query (all options when empty).
     fn refresh(&mut self) {
         let query = self.query.trim().to_owned();

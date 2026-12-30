@@ -72,6 +72,10 @@ impl Theme {
         }
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.muted);
         ctx.set_visuals(visuals);
+        // Animations (notably the floating scrollbar hover fade) can keep
+        // requesting repaints and burn CPU while idle; the launcher uses
+        // immediate state changes instead.
+        ctx.style_mut(|style| style.animation_time = 0.0);
     }
 }
 

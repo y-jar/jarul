@@ -3,6 +3,8 @@
 let
   release = import ./release.nix;
   runtimeLibs = with pkgs; [
+    # Keep libGL while jarul-bin still pins a released GL-linked .deb; drop
+    # it after the next non-GL release.
     libGL
     libxkbcommon
     wayland

@@ -18,7 +18,7 @@ pub fn state_dir() -> Option<PathBuf> {
     project().and_then(|p| p.state_dir().map(|d| d.to_path_buf()))
 }
 
-/// Directory for the palette and icon caches.
+/// Directory for the palette cache.
 pub fn cache_dir() -> Option<PathBuf> {
     project().map(|p| p.cache_dir().to_path_buf())
 }

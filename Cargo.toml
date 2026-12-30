@@ -7,10 +7,7 @@ description = "A Wayland-native application launcher and overlay surface"
 
 [dependencies]
 egui = "0.33"
-egui_glow = "0.33"
-glutin = "0.32"
 sctk = { package = "smithay-client-toolkit", version = "0.21", features = ["system"] }
-raw-window-handle = "0.6"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 calloop = "0.14"
@@ -23,20 +20,27 @@ directories = "6"
 nucleo-matcher = "0.3"
 freedesktop-desktop-entry = { version = "0.8", default-features = false }
 resvg = { version = "0.51", default-features = false }
+libc = "0.2"
 
 [profile.release]
-lto = "thin"
+# Size over speed: the launcher is light UI work, and a smaller binary
+# stays smaller in memory (less resident .text).
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = true
+# A panic in a launcher kills the process either way; skipping unwinding
+# tables saves space. (`cargo test --release` is unsupported with this.)
+panic = "abort"
 
 # `cargo deb` metadata (used by .github/workflows/release.yml).
-# Wayland and EGL are loaded at runtime, so they are declared by hand;
-# `$auto` adds whatever the binary links against.
+# Wayland and xkbcommon are loaded at runtime, so they are declared by hand;
+# `$auto` adds whatever else the binary links against.
 [package.metadata.deb]
 maintainer = "y-jar <noreply@users.noreply.github.com>"
 section = "utils"
 priority = "optional"
-depends = "$auto, libwayland-client0, libegl1, libgl1, libxkbcommon0"
+depends = "$auto, libwayland-client0, libxkbcommon0"
 extended-description = "A Wayland-native application launcher and overlay surface: grid or list of desktop applications, weighted fuzzy search, favorites, wallpaper-derived colors and a dmenu mode."
 assets = [
   ["target/release/jarul", "usr/bin/", "755"],

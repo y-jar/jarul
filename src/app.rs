@@ -130,6 +130,58 @@ impl App {
         app
     }
 
+    /// Constructs an app from fixed data for deterministic render tests.
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        config: Config,
+        state: State,
+        entries: Vec<Entry>,
+        theme: Theme,
+        icons: IconCache,
+    ) -> App {
+        let mut app = App {
+            scorer: Scorer::new(config.weights.clone()),
+            vim: Vim::new(config.vim_bindings),
+            config,
+            state,
+            entries,
+            theme,
+            icons,
+            query: String::new(),
+            last_query: String::new(),
+            visible: Vec::new(),
+            selected: 0,
+            scroll_to_selection: false,
+            show_help: false,
+            message: None,
+            themed: false,
+            focus_search: true,
+            cursor_to_end: false,
+        };
+        app.refresh();
+        app
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_query_for_test(&mut self, query: &str) {
+        self.query = query.to_owned();
+        self.selected = 0;
+        self.scroll_to_selection = true;
+        self.message = None;
+        self.refresh();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selected_for_test(&mut self, selected: usize) {
+        self.selected = selected.min(self.visible.len().saturating_sub(1));
+        self.scroll_to_selection = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_help_for_test(&mut self, show_help: bool) {
+        self.show_help = show_help;
+    }
+
     // ---------------------------------------------------------------- list
 
     /// Tiles per row for the current layout.
@@ -299,17 +351,24 @@ impl App {
 
         // Normal mode owns the typed characters; take them before the search
         // box can see them, so `j` is a move and not a letter in the query.
-        let typed: Vec<char> = if self.vim.mode() == Mode::Normal && !self.show_help {
+        // While help is open, swallow text too so the hidden query cannot
+        // change behind it.
+        let consume_text = self.show_help || self.vim.mode() == Mode::Normal;
+        let typed: Vec<char> = if consume_text {
+            let collect = !self.show_help;
             ctx.input_mut(|i| {
-                let chars = i
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Text(text) => Some(text.chars().collect::<Vec<_>>()),
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect();
+                let chars = if collect {
+                    i.events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::Text(text) => Some(text.chars().collect::<Vec<_>>()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 i.events
                     .retain(|event| !matches!(event, egui::Event::Text(_)));
                 chars
@@ -323,6 +382,7 @@ impl App {
                 self.show_help = false;
                 self.focus_search = true;
             }
+            ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID)));
             return;
         }
 
@@ -480,17 +540,27 @@ impl App {
             Layout::List => (TileKind::Row, ui.available_width(), ROW_HEIGHT),
         };
 
+        let tile_size = Vec2::new(tile_width, tile_height);
         for (row_number, row) in visible.chunks(columns).enumerate() {
             ui.horizontal(|ui| {
                 for (column, &entry_index) in row.iter().enumerate() {
                     let position = row_number * columns + column;
                     let entry = &entries[entry_index];
-                    let icon = icons
-                        .texture(ctx, entry.icon.as_deref())
-                        .map(|texture| texture.id());
-                    // Highlight with the icon's own vibe; colorless icons use
-                    // the wallpaper/theme accent.
-                    let accent = icons.accent(entry.icon.as_deref()).unwrap_or(theme.accent);
+                    // Do not decode icons for tiles outside the scroll
+                    // viewport; they would all be loaded on the first frame
+                    // of an empty query and inflate memory.
+                    let visible_tile =
+                        ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
+                    let icon_name = entry.icon.as_deref();
+                    let (icon, accent) = if visible_tile {
+                        let icon = icons.texture(ctx, icon_name).map(|texture| texture.id());
+                        // Highlight with the icon's own vibe; colorless icons
+                        // use the wallpaper/theme accent.
+                        let accent = icons.accent(icon_name).unwrap_or(theme.accent);
+                        (icon, accent)
+                    } else {
+                        (None, theme.accent)
+                    };
                     let content = Tile {
                         name: &entry.name,
                         detail: entry.generic.as_deref(),
@@ -499,13 +569,7 @@ impl App {
                         favorite: state.is_favorite(&entry.id),
                         accent,
                     };
-                    let response = tile(
-                        ui,
-                        kind,
-                        Vec2::new(tile_width, tile_height),
-                        theme,
-                        &content,
-                    );
+                    let response = tile(ui, kind, tile_size, theme, &content);
 
                     if response.clicked() {
                         click = Some(Click::Launch(entry_index));
@@ -670,7 +734,7 @@ impl Ui for App {
 
         // Keep typing focus: egui drops it on Esc/Enter, and the search box
         // should stay live while in insert mode.
-        if typing {
+        if typing && !ctx.memory(|m| m.has_focus(search_id)) {
             ctx.memory_mut(|m| m.request_focus(search_id));
         }
 

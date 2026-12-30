@@ -14,7 +14,8 @@
 //! directory or in `pixmaps`. SVG icons are rendered with `resvg`.
 //!
 //! Nothing is cached on disk (like fuzzel): icons are found and decoded on each
-//! run, and only the GPU textures are kept while the launcher is open.
+//! run, and only the in-memory egui textures are kept while the launcher is
+//! open.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -28,6 +29,9 @@ const FALLBACK_THEMES: &[&str] = &["hicolor", "Adwaita", "breeze", "Papirus"];
 const SIZES: &[u32] = &[64, 48, 128, 96, 256, 32, 512, 24, 22, 16];
 /// Directory names an icon may live in inside a theme.
 const CONTEXTS: &[&str] = &["apps", "categories"];
+/// Number of icon decodes between `malloc_trim` calls; trimming after every
+/// icon is needlessly expensive on the first frame.
+const TRIM_BATCH: usize = 16;
 
 /// Loads icons on first use and keeps their textures; failed lookups are
 /// remembered so they are not retried every frame.
@@ -37,6 +41,8 @@ pub struct IconCache {
     /// The "vibe" color of each loaded icon; `None` for colorless icons.
     accents: HashMap<String, Option<egui::Color32>>,
     failed: HashSet<String>,
+    /// Decodes since the last `trim_heap` call.
+    loads_since_trim: usize,
 }
 
 impl IconCache {
@@ -47,7 +53,34 @@ impl IconCache {
             textures: HashMap::new(),
             accents: HashMap::new(),
             failed: HashSet::new(),
+            loads_since_trim: 0,
         }
+    }
+
+    /// Empty cache for deterministic render tests; never reads GTK settings.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> IconCache {
+        IconCache {
+            theme: None,
+            textures: HashMap::new(),
+            accents: HashMap::new(),
+            failed: HashSet::new(),
+            loads_since_trim: 0,
+        }
+    }
+
+    /// Registers a synthetic icon texture without filesystem lookup.
+    #[cfg(test)]
+    pub(crate) fn insert_fixture(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        image: egui::ColorImage,
+        accent: Option<egui::Color32>,
+    ) {
+        let texture = ctx.load_texture(name.to_owned(), image, egui::TextureOptions::LINEAR);
+        self.textures.insert(name.to_owned(), texture);
+        self.accents.insert(name.to_owned(), accent);
     }
 
     /// The highlight color for an already loaded icon (see [`crate::accent`]).
@@ -74,6 +107,13 @@ impl IconCache {
                     let texture =
                         ctx.load_texture(name.to_owned(), image, egui::TextureOptions::LINEAR);
                     self.textures.insert(name.to_owned(), texture);
+                    // Decoding a large icon allocates its full size before
+                    // thumbnailing; give those pages back in batches.
+                    self.loads_since_trim += 1;
+                    if self.loads_since_trim >= TRIM_BATCH {
+                        self.loads_since_trim = 0;
+                        crate::trim_heap();
+                    }
                 }
                 None => {
                     self.failed.insert(name.to_owned());

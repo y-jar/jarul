@@ -12,8 +12,8 @@ const MIN_ALPHA: u8 = 128;
 /// Pixels less colorful than this (max channel minus min channel, 0..=255)
 /// count as grey and are ignored.
 const MIN_CHROMA: u8 = 36;
-/// Fraction of counted pixels the winning hue must hold; below this the icon
-/// is too multicolored to have one vibe... except it still picks the best.
+/// Minimum fraction of visible pixels that must be colorful for the icon to
+/// have a vibe; below this the icon is treated as greyscale/transparent.
 const MIN_COLORFUL_SHARE: f32 = 0.04;
 
 /// Hue of an RGB color in degrees `0.0..360.0`, plus its chroma (0..=255).

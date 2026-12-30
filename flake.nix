@@ -13,7 +13,6 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
       runtimeLibs = pkgs: with pkgs; [
-        libGL
         libxkbcommon
         wayland
         fontconfig

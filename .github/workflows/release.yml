@@ -37,8 +37,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev \
-            libgl1-mesa-dev libfontconfig1-dev libfreetype-dev
+            pkg-config libwayland-dev libxkbcommon-dev \
+            libfontconfig1-dev libfreetype-dev
 
       - name: tests
         run: cargo test

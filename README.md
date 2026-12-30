@@ -90,7 +90,7 @@ settings), then `hicolor`, `Adwaita`, `breeze` and `Papirus`. Both common
 directory layouts are searched (`48x48/apps/` and `apps/48/`), as are
 `scalable` folders, bare files in the icons directory, and `pixmaps`. SVG icons
 are rendered with `resvg`; PNG, JPEG, ICO and WebP are decoded. Nothing is
-cached on disk (like fuzzel); all icons load in about 70 ms.
+cached on disk (like fuzzel); visible icons are decoded lazily as needed.
 
 ## Transparency, blur and animation
 
@@ -176,13 +176,14 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `clippy -D warnings`,
 
 | File | Role |
 | --- | --- |
-| `src/overlay.rs` | Wayland layer-shell window, EGL, egui frame loop, input |
+| `src/overlay.rs` | Wayland layer-shell window, wl_shm buffers, egui frame loop, input |
+| `src/raster.rs`, `src/textures.rs` | software rasterizer and CPU texture store |
 | `src/app.rs` | launcher: search, favorites, commands, drawing |
 | `src/dmenu.rs` | stdin/stdout filter mode |
 | `src/ui/` | theme (translucency), tile painter, panel + search box, help |
 | `src/blur.rs` | compositor blur protocols |
 | `src/accent.rs` | per-icon highlight color |
-| `src/pixelate.rs` | pixelate-out close animation |
+| `src/pixelate.rs` | CPU pixelate-out close animation |
 | `src/launch.rs` | detached app start, terminal wrapping |
 | `src/vim.rs`, `src/nav.rs`, `src/commands.rs` | pure, unit-tested logic |
 | `src/config.rs`, `src/state.rs`, `src/palette.rs` | settings, favorites/usage, colors |

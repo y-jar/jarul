@@ -73,10 +73,16 @@ pub fn resolve(mode: PaletteMode, wallpaper_path: Option<&str>) -> Palette {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // "v3": the extraction algorithm changed; older cache entries are ignored.
-    let key = format!("v3|{}|{}|{}", path.display(), metadata.len(), mtime);
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    // "v4": the cache key gained subsecond mtime; older entries are ignored.
+    let key = format!(
+        "v4|{}|{}|{}:{}",
+        path.display(),
+        metadata.len(),
+        mtime.0,
+        mtime.1
+    );
 
     if let Some(cached) = load_cache(&key) {
         return cached;
@@ -140,16 +146,31 @@ fn hyprpaper_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     let text = fs::read_to_string(base.join("hypr/hyprpaper.conf")).ok()?;
+    hyprpaper_candidates(&text)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Image paths named by `preload = path` and `wallpaper = monitor,path`
+/// lines in a hyprpaper config, in file order.
+fn hyprpaper_candidates(text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(path) = trimmed.strip_prefix("preload = ") {
-            let path = PathBuf::from(path.trim());
-            if path.is_file() {
-                return Some(path);
-            }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let path = match key.trim() {
+            "preload" => value,
+            "wallpaper" => value.split_once(',').map_or(value, |(_, path)| path.trim()),
+            _ => continue,
+        };
+        let path = path.trim();
+        if !path.is_empty() {
+            paths.push(PathBuf::from(path));
         }
     }
-    None
+    paths
 }
 
 fn load_cache(key: &str) -> Option<Palette> {
@@ -327,14 +348,21 @@ fn palette_from_dominant(dominant: Lab) -> Palette {
 /// Builds the palette for a wallpaper file, or `None` if it cannot be read or
 /// has no meaningful color.
 fn compute(path: &Path) -> Option<Palette> {
-    let image = image::ImageReader::open(path).ok()?.decode().ok()?;
-    let pixels: Vec<[u8; 3]> = image
-        .thumbnail(THUMB, THUMB)
-        .to_rgb8()
-        .pixels()
-        .map(|p| [p[0], p[1], p[2]])
-        .collect();
-    dominant_color(&pixels).map(palette_from_dominant)
+    let palette = (|| -> Option<Palette> {
+        let image = image::ImageReader::open(path).ok()?.decode().ok()?;
+        let pixels: Vec<[u8; 3]> = image
+            .thumbnail(THUMB, THUMB)
+            .to_rgb8()
+            .pixels()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
+        dominant_color(&pixels).map(palette_from_dominant)
+    })();
+    // The decoded wallpaper (tens of MB for a 4K image) is gone by now, even
+    // when decoding failed; hand the pages back instead of letting the
+    // allocator arena keep them as RSS.
+    crate::trim_heap();
+    palette
 }
 
 #[cfg(test)]
@@ -429,5 +457,23 @@ mod tests {
         );
         assert_eq!(first_image_path("color: 112233"), None);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn hyprpaper_reads_preload_and_wallpaper_lines() {
+        let candidates = hyprpaper_candidates(
+            "preload = /walls/a.png\n\
+             wallpaper = DP-1,/walls/b.jpg\n\
+             wallpaper=, /walls/c.png\n\
+             splash = false\n",
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/walls/a.png"),
+                PathBuf::from("/walls/b.jpg"),
+                PathBuf::from("/walls/c.png"),
+            ]
+        );
     }
 }

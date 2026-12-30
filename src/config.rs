@@ -185,6 +185,18 @@ impl Reader<'_> {
         }
     }
 
+    /// Reads a string value, warning when the key is present but not a string.
+    fn string(&mut self, key: &str) -> Option<String> {
+        let value = self.table.get(key)?;
+        match value.as_str() {
+            Some(text) => Some(text.to_owned()),
+            None => {
+                self.warn(key, "expected a string");
+                None
+            }
+        }
+    }
+
     /// Reads `blur`: a boolean, or one of the strings older versions used
     /// (`"off"` and `"frost"` mean false; any other string means true).
     fn blur_flag(&mut self) -> Option<bool> {
@@ -252,42 +264,48 @@ impl Config {
         let opacity = reader
             .float("opacity", 0.0, 1.0)
             .map_or(defaults.opacity, |v| v as f32);
-        let vim_bindings = reader.boolean("vim-bindings").unwrap_or(false);
+        let vim_bindings = reader
+            .boolean("vim-bindings")
+            .unwrap_or(defaults.vim_bindings);
         let close_animation = reader
             .boolean("close-animation")
             .unwrap_or(defaults.close_animation);
 
-        let wallpaper_path = match table.get("wallpaper-path").and_then(toml::Value::as_str) {
-            Some("") | None => None,
-            Some(path) => Some(path.to_owned()),
-        };
+        let wallpaper_path = reader
+            .string("wallpaper-path")
+            .filter(|path| !path.is_empty());
 
         let scroll_speed = reader
             .float("scroll-speed", 0.1, 20.0)
             .map_or(defaults.scroll_speed, |v| v as f32);
-        let icon_theme = match table.get("icon-theme").and_then(toml::Value::as_str) {
-            Some("") | None => None,
-            Some(name) => Some(name.to_owned()),
-        };
+        let icon_theme = reader.string("icon-theme").filter(|name| !name.is_empty());
 
-        let weights = match table.get("weights").and_then(toml::Value::as_table) {
-            Some(weights_table) => {
-                let mut weights_reader = Reader {
-                    table: weights_table,
-                    warnings: &mut warnings,
-                };
-                let default_weights = Weights::default();
-                let mut read = |key: &str, fallback: f64| {
-                    weights_reader.float(key, 0.0, 1.0).unwrap_or(fallback)
-                };
-                Weights {
-                    name: read("name", default_weights.name),
-                    generic: read("generic", default_weights.generic),
-                    comment: read("comment", default_weights.comment),
-                    keywords: read("keywords", default_weights.keywords),
-                    categories: read("categories", default_weights.categories),
+        let weights = match table.get("weights") {
+            Some(value) => match value.as_table() {
+                Some(weights_table) => {
+                    let mut weights_reader = Reader {
+                        table: weights_table,
+                        warnings: &mut warnings,
+                    };
+                    let default_weights = Weights::default();
+                    let mut read = |key: &str, fallback: f64| {
+                        weights_reader.float(key, 0.0, 1.0).unwrap_or(fallback)
+                    };
+                    Weights {
+                        name: read("name", default_weights.name),
+                        generic: read("generic", default_weights.generic),
+                        comment: read("comment", default_weights.comment),
+                        keywords: read("keywords", default_weights.keywords),
+                        categories: read("categories", default_weights.categories),
+                    }
                 }
-            }
+                None => {
+                    warnings.push(
+                        "config key `weights` invalid (expected a table); using default".to_owned(),
+                    );
+                    Weights::default()
+                }
+            },
             None => Weights::default(),
         };
 
@@ -408,6 +426,16 @@ mod tests {
         let (config, warnings) = Config::parse("scroll-speed = 500");
         assert_eq!(config.scroll_speed, Config::default().scroll_speed);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn malformed_strings_and_weights_warn_and_default() {
+        let (config, warnings) =
+            Config::parse("wallpaper-path = 12\nicon-theme = []\nweights = 5\n");
+        assert!(config.wallpaper_path.is_none());
+        assert!(config.icon_theme.is_none());
+        assert_eq!(config.weights.name, Weights::default().name);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
     }
 
     #[test]

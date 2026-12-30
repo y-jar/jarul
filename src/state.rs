@@ -80,6 +80,19 @@ impl State {
         }
     }
 
+    /// In-memory state for deterministic render tests; never touches disk.
+    #[cfg(test)]
+    pub(crate) fn fixture(favorites: &[&str], usage: &[(&str, u64)]) -> State {
+        State {
+            pins: favorites.iter().map(|id| (*id).to_owned()).collect(),
+            usage: usage
+                .iter()
+                .map(|(id, count)| ((*id).to_owned(), *count))
+                .collect(),
+            state_dir: None,
+        }
+    }
+
     /// Favorite ids in the order they were added.
     pub fn favorites(&self) -> &[String] {
         &self.pins
