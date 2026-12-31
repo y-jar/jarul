@@ -63,8 +63,8 @@ pub enum OutputMode {
 }
 
 /// What a menu item does when activated.
-// Phase A parses these; the variant fields are read when the menu UI (Phase B)
-// dispatches an action.
+// The menu UI dispatches every variant; `timeout_ms` is only read by the
+// phase C shell runner, hence the allow.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum SubAction {
@@ -84,8 +84,8 @@ pub enum SubAction {
 }
 
 /// One entry in a menu.
-// Phase A parses these; icon/widget are rendered by the menu UI (Phase B), and
-// `widget` stays unread by design until widgets land.
+// The menu UI reads label/icon/action; `widget` stays unread by design until
+// widgets land, hence the allow.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SubItem {
@@ -98,9 +98,6 @@ pub struct SubItem {
 
 /// One menu: its id (the filename stem), title, optional layout overrides, and
 /// the items it lists.
-// Phase A parses these; title/layout/columns are rendered by the menu UI
-// (Phase B).
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Sub {
     /// Filename without extension; the stable key for ordering and references.
@@ -163,17 +160,27 @@ impl Sub {
         };
 
         let mut items = Vec::new();
-        if let Some(raw_items) = table.get("item").and_then(|i| i.as_array()) {
-            for (index, raw) in raw_items.iter().enumerate() {
-                let Some(item) = raw.as_table() else {
-                    notes.push(format!("item #{index} is not a table; skipping menu"));
+        match table.get("item") {
+            // No `item` key at all: a valid menu with no items.
+            None => {}
+            // Present but not a list of tables: a config mistake worth a note.
+            Some(value) => {
+                let Some(raw_items) = value.as_array() else {
+                    notes
+                        .push("`item` must be a list of [[item]] tables; skipping menu".to_owned());
                     return (None, notes);
                 };
-                match parse_item(item) {
-                    Ok(item) => items.push(item),
-                    Err(reason) => {
-                        notes.push(format!("item #{index}: {reason}; skipping menu"));
+                for (index, raw) in raw_items.iter().enumerate() {
+                    let Some(item) = raw.as_table() else {
+                        notes.push(format!("item #{index} is not a table; skipping menu"));
                         return (None, notes);
+                    };
+                    match parse_item(item) {
+                        Ok(item) => items.push(item),
+                        Err(reason) => {
+                            notes.push(format!("item #{index}: {reason}; skipping menu"));
+                            return (None, notes);
+                        }
                     }
                 }
             }
@@ -213,7 +220,7 @@ fn parse_item(item: &toml::Table) -> Result<SubItem, String> {
     let widget = optional_str(item, "widget")?;
     let action = match item.get("action").and_then(|a| a.as_table()) {
         Some(action) => parse_action(action)?,
-        None => return Err("missing [action] table".to_owned()),
+        None => return Err("missing action; each item needs an action.type field".to_owned()),
     };
     Ok(SubItem {
         label,
@@ -319,8 +326,15 @@ pub fn load() -> Vec<Sub> {
     let Some(dir) = paths::subs_dir() else {
         return Vec::new();
     };
-    let Ok(directory) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let directory = match fs::read_dir(&dir) {
+        Ok(directory) => directory,
+        // A missing subs/ directory is the normal "no subs configured" case;
+        // anything else (permissions, I/O) is worth saying out loud.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            eprintln!("jarul: could not read {}: {err}", dir.display());
+            return Vec::new();
+        }
     };
 
     let mut files: Vec<PathBuf> = directory
@@ -503,12 +517,22 @@ action.menu = "net-advanced"
     fn bad_item_is_skipped_with_a_reason() {
         let (sub, notes) = Sub::parse("[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\n", "x");
         assert!(sub.is_none());
-        assert!(notes[0].contains("[action]"), "{notes:?}");
+        assert!(notes[0].contains("action.type"), "{notes:?}");
 
         let text = "[menu]\ntitle = \"X\"\n[[item]]\naction.type = \"launch\"\naction.id = \"x\"\n";
         let (sub, notes) = Sub::parse(text, "x");
         assert!(sub.is_none());
         assert!(notes[0].contains("label"), "{notes:?}");
+    }
+
+    #[test]
+    fn wrong_typed_item_key_is_reported_not_silently_empty() {
+        // A root-level `item` that is not a list of tables (e.g. a stray
+        // `item = "oops"` instead of `[[item]]`) must surface as a note, not a
+        // silently-empty menu. `item` lives at the document root, beside `[menu]`.
+        let (sub, notes) = Sub::parse("item = \"oops\"\n[menu]\ntitle = \"X\"\n", "x");
+        assert!(sub.is_none());
+        assert!(notes.iter().any(|n| n.contains("[[item]]")), "{notes:?}");
     }
 
     #[test]

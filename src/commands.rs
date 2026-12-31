@@ -54,6 +54,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "drag favorites (or h/l) into a new order",
     },
     CommandSpec {
+        name: "menu",
+        aliases: &[],
+        usage: "menu",
+        summary: "open the subs menus",
+    },
+    CommandSpec {
         name: "quit",
         aliases: &["q"],
         usage: "quit",
@@ -69,6 +75,8 @@ pub enum Command {
     SetColumns(u32),
     ClearFavorites,
     Reorder,
+    /// Open the user-authored subs menus (`:menu`).
+    Menu,
     Quit,
 }
 
@@ -119,6 +127,7 @@ fn build(name: &str, argument: Option<&str>) -> Result<Command, CommandError> {
         },
         "clear-favorites" => Ok(Command::ClearFavorites),
         "reorder" => Ok(Command::Reorder),
+        "menu" => Ok(Command::Menu),
         "quit" => Ok(Command::Quit),
         other => unreachable!("command `{other}` is in COMMANDS but not handled in build()"),
     }

@@ -93,6 +93,29 @@ pub fn launch(entry: &Entry) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+/// Spawns a shell command detached from the launcher, so it keeps running
+/// after jarul exits. This backs `on_output = "none"` sub actions: the command
+/// owns its own output, side effects and failure reporting, and jarul observes
+/// nothing (it has already closed by the time the command does its work).
+///
+/// `selection` and `query` are handed to the command as environment variables
+/// (`JARUL_SELECTION`, `JARUL_QUERY`), never interpolated into the command
+/// line, so quoting stays the shell's problem.
+pub fn spawn_shell(command: &str, selection: &str, query: &str) -> Result<(), String> {
+    Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .env("JARUL_SELECTION", selection)
+        .env("JARUL_QUERY", query)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

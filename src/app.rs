@@ -32,6 +32,7 @@ use crate::nav::{self, Move};
 use crate::overlay::{Control, Ui};
 use crate::palette::{self, Palette};
 use crate::state::State;
+use crate::subs::{self, OutputMode, Sub, SubAction, SubItem};
 use crate::ui::help;
 use crate::ui::panel::{search_box, Panel};
 use crate::ui::theme::Theme;
@@ -200,6 +201,17 @@ impl DragSplash {
     }
 }
 
+/// One level of the subs menu drill-in: either the root list of every menu,
+/// or one specific menu. [`App::menu_stack`] always bottoms out at
+/// [`MenuView::Menus`], so Esc at the root exits menu mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuView {
+    /// The root view: lists every loaded sub, by title.
+    Menus,
+    /// A specific menu, an index into [`App::subs`].
+    Sub(usize),
+}
+
 pub struct App {
     config: Config,
     state: State,
@@ -243,6 +255,15 @@ pub struct App {
     /// Pixel-splash from the last drag drop, or `None`. Purely decorative;
     /// [`Self::draw_drag_overlay`] draws it and clears it once it expires.
     splash: Option<DragSplash>,
+    /// Loaded subs menus (empty when `~/.config/jarul/subs` is missing).
+    subs: Vec<Sub>,
+    /// True while the subs menu overlay is showing.
+    menu_mode: bool,
+    /// Drill-in stack for menu mode. The last entry is the current view; the
+    /// stack always bottoms out at [`MenuView::Menus`] (the root list).
+    menu_stack: Vec<MenuView>,
+    /// Index selected within the current menu view.
+    menu_selected: usize,
 }
 
 impl App {
@@ -261,6 +282,10 @@ impl App {
             drag_from: None,
             drag_started_at: None,
             splash: None,
+            subs: subs::load(),
+            menu_mode: false,
+            menu_stack: Vec::new(),
+            menu_selected: 0,
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -298,6 +323,10 @@ impl App {
             drag_from: None,
             drag_started_at: None,
             splash: None,
+            subs: Vec::new(),
+            menu_mode: false,
+            menu_stack: Vec::new(),
+            menu_selected: 0,
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -469,6 +498,18 @@ impl App {
                     self.finish_command();
                 }
             }
+            Command::Menu => {
+                if self.subs.is_empty() {
+                    // Keep the query so the hint renders like a command error.
+                    self.message =
+                        Some("no subs configured (add *.toml to ~/.config/jarul/subs)".to_owned());
+                } else {
+                    self.menu_mode = true;
+                    self.menu_stack = vec![MenuView::Menus];
+                    self.menu_selected = 0;
+                    self.finish_command();
+                }
+            }
             Command::Quit => ctl.close(),
         }
     }
@@ -521,8 +562,9 @@ impl App {
         // Normal mode owns the typed characters; take them before the search
         // box can see them, so `j` is a move and not a letter in the query.
         // While help is open, swallow text too so the hidden query cannot
-        // change behind it.
-        let consume_text = self.show_help || self.vim.mode() == Mode::Normal;
+        // change behind it. Menu mode does the same: `hjkl` move the selection
+        // and the (inert) search box must never see the letters.
+        let consume_text = self.show_help || self.menu_mode || self.vim.mode() == Mode::Normal;
         let typed: Vec<char> = if consume_text {
             let collect = !self.show_help;
             ctx.input_mut(|i| {
@@ -581,6 +623,54 @@ impl App {
             }
             if let Some(movement) = movement {
                 self.move_selected_favorite(movement);
+            }
+            return;
+        }
+
+        // Menu mode: the search box is inert. Arrows or hjkl move the
+        // selection, Enter opens a menu (root) or activates an item, Esc pops
+        // the stack (or exits at the root).
+        if self.menu_mode {
+            if escape {
+                if self.menu_stack.len() > 1 {
+                    self.menu_stack.pop();
+                    self.menu_selected = 0;
+                    self.message = None;
+                } else {
+                    self.menu_mode = false;
+                }
+                return;
+            }
+            let columns = self.menu_layout_columns().1;
+            let count = self.menu_item_count();
+            let mut movement = None;
+            if up {
+                movement = Some(Move::Up);
+            }
+            if down {
+                movement = Some(Move::Down);
+            }
+            if left {
+                movement = Some(Move::Left);
+            }
+            if right {
+                movement = Some(Move::Right);
+            }
+            for &ch in &typed {
+                match ch {
+                    'k' => movement = Some(Move::Up),
+                    'j' => movement = Some(Move::Down),
+                    'h' => movement = Some(Move::Left),
+                    'l' => movement = Some(Move::Right),
+                    _ => {}
+                }
+            }
+            if let Some(movement) = movement {
+                self.menu_selected = nav::step(self.menu_selected, count, columns, movement);
+            }
+            if enter {
+                let index = self.menu_selected;
+                self.menu_open_or_activate(index, ctl);
             }
             return;
         }
@@ -811,6 +901,216 @@ impl App {
             self.state.move_favorite(from, to);
             self.reorder_index = to;
         }
+    }
+
+    // ----------------------------------------------------------------- menus
+
+    /// The effective `(layout, columns)` for the current menu view. A sub may
+    /// override the global layout and column count; the root view always uses
+    /// the global settings.
+    fn menu_layout_columns(&self) -> (Layout, usize) {
+        let sub = match self.menu_stack.last().copied() {
+            Some(MenuView::Sub(index)) => self.subs.get(index),
+            _ => None,
+        };
+        match sub {
+            Some(sub) => {
+                let layout = sub.layout.unwrap_or(self.config.layout);
+                let columns = match layout {
+                    Layout::Grid => sub.columns.unwrap_or(self.config.grid_columns) as usize,
+                    Layout::List => 1,
+                };
+                (layout, columns.max(1))
+            }
+            None => (self.config.layout, self.columns()),
+        }
+    }
+
+    /// Number of selectable tiles in the current menu view.
+    fn menu_item_count(&self) -> usize {
+        match self.menu_stack.last().copied() {
+            Some(MenuView::Menus) => self.subs.len(),
+            Some(MenuView::Sub(index)) => self.subs.get(index).map_or(0, |sub| sub.items.len()),
+            None => 0,
+        }
+    }
+
+    /// Push a menu onto the drill-in stack, reset the selection, and drop any
+    /// feedback from the previous view so it doesn't linger on the new one.
+    fn push_menu(&mut self, sub_index: usize) {
+        self.menu_stack.push(MenuView::Sub(sub_index));
+        self.menu_selected = 0;
+        self.message = None;
+    }
+
+    /// Activates the tile at `index` in the current menu view: on the root it
+    /// opens that menu, inside a menu it runs the item's action.
+    fn menu_open_or_activate(&mut self, index: usize, ctl: &mut Control) {
+        match self.menu_stack.last().copied() {
+            Some(MenuView::Menus) => {
+                if index < self.subs.len() {
+                    self.push_menu(index);
+                }
+            }
+            Some(MenuView::Sub(sub_index)) => {
+                // Clone the item so the borrow of `subs` ends before the
+                // action runs (actions take `&mut self`).
+                let item = self
+                    .subs
+                    .get(sub_index)
+                    .and_then(|sub| sub.items.get(index))
+                    .cloned();
+                if let Some(item) = item {
+                    self.activate_item(&item, ctl);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Runs the action attached to a menu item.
+    fn activate_item(&mut self, item: &SubItem, ctl: &mut Control) {
+        match &item.action {
+            SubAction::Launch { id } => match self.entries.iter().position(|e| &e.id == id) {
+                Some(entry_index) => {
+                    if self.launch(entry_index) {
+                        ctl.close_with(0);
+                    }
+                }
+                None => self.message = Some(format!("no app with id \"{id}\"")),
+            },
+            SubAction::Command { line } => {
+                // The stored line may or may not carry the `:` prefix; accept
+                // both by prepending it when missing.
+                let line = if line.starts_with(commands::PREFIX) {
+                    line.clone()
+                } else {
+                    format!("{}{line}", commands::PREFIX)
+                };
+                match commands::parse(&line) {
+                    Some(Ok(command)) => self.run_command(command, ctl),
+                    Some(Err(error)) => self.message = Some(error.0),
+                    None => {}
+                }
+                // A command that opens another mode (reorder, help) must not
+                // leave the menu stacked underneath it.
+                if self.reorder_mode || self.show_help {
+                    self.menu_mode = false;
+                }
+            }
+            SubAction::Submenu { menu } => match self.subs.iter().position(|sub| sub.id == *menu) {
+                Some(sub_index) => self.push_menu(sub_index),
+                None => self.message = Some(format!("no submenu named \"{menu}\"")),
+            },
+            SubAction::Shell {
+                command, on_output, ..
+            } => match on_output {
+                OutputMode::None => {
+                    // Fire-and-forget: the command owns its own output, side
+                    // effects and failures. Detach it so it survives jarul
+                    // exiting, then close.
+                    match crate::launch::spawn_shell(command, &item.label, &self.query) {
+                        Ok(()) => ctl.close_with(0),
+                        Err(reason) => {
+                            self.message = Some(format!("could not run the command: {reason}"))
+                        }
+                    }
+                }
+                OutputMode::Message | OutputMode::View => {
+                    // Staying open to show a command's result needs a
+                    // background thread; that is phase C.
+                    self.message = Some("interactive shell output arrives in phase C".to_owned());
+                }
+            },
+        }
+    }
+
+    /// Draws the current menu view (the root list of menus, or one menu's
+    /// items) and returns the index of the tile that was clicked, if any.
+    fn show_menu_panel(&mut self, ui: &mut egui::Ui, ctx: &Context) -> Option<usize> {
+        // Feedback for the last activation (a missing app, a bad command, the
+        // phase-C placeholder), so the user sees why nothing seemed to happen.
+        if let Some(message) = &self.message {
+            ui.label(RichText::new(message).color(self.theme.accent));
+            ui.add_space(6.0);
+        }
+        let (layout, columns) = self.menu_layout_columns();
+        // `(name, icon)` pairs for the current view. Cloned so the borrow of
+        // `subs` ends before the draw loop borrows the icon cache.
+        let items: Vec<(String, Option<String>)> = match self.menu_stack.last().copied() {
+            Some(MenuView::Menus) => self
+                .subs
+                .iter()
+                .map(|sub| (sub.title.clone(), Some("folder".to_owned())))
+                .collect(),
+            Some(MenuView::Sub(index)) => self
+                .subs
+                .get(index)
+                .map(|sub| {
+                    sub.items
+                        .iter()
+                        .map(|item| (item.label.clone(), item.icon.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let selected = self.menu_selected.min(items.len().saturating_sub(1));
+
+        let App { icons, theme, .. } = self;
+        let kind = match layout {
+            Layout::Grid => TileKind::Grid,
+            Layout::List => TileKind::Row,
+        };
+        let tile_height = match layout {
+            Layout::Grid => GRID_TILE_HEIGHT,
+            Layout::List => ROW_HEIGHT,
+        };
+        let tile_width = grid_tile_width(ui.available_width(), columns);
+        let tile_size = Vec2::new(tile_width, tile_height);
+
+        let mut clicked = None;
+        ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
+        for (row_number, row) in items.chunks(columns).enumerate() {
+            ui.horizontal(|ui| {
+                for (column, (name, icon_name)) in row.iter().enumerate() {
+                    let index = row_number * columns + column;
+                    let visible =
+                        ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
+                    let (icon, accent) = if visible {
+                        let icon = icons
+                            .texture(ctx, icon_name.as_deref())
+                            .map(|texture| texture.id());
+                        let accent = icons.accent(icon_name.as_deref()).unwrap_or(theme.accent);
+                        (icon, accent)
+                    } else {
+                        (None, theme.accent)
+                    };
+                    let content = Tile {
+                        name,
+                        detail: None,
+                        icon,
+                        selected: index == selected,
+                        favorite: false,
+                        accent,
+                    };
+                    let response = tile(ui, kind, tile_size, theme, &content, egui::Sense::click());
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                    if index == selected {
+                        response.scroll_to_me(None);
+                    }
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Subs:  arrows or h/j/k/l to move  ·  Enter to open  ·  Esc to go back")
+                .color(theme.muted),
+        );
+        clicked
     }
 
     /// Draws the favorites grid in reorder mode and returns the index clicked
@@ -1137,10 +1437,13 @@ impl Ui for App {
 
         let theme = self.theme;
         let search_id = Id::new(SEARCH_ID);
-        let typing = self.vim.mode() == Mode::Insert && !self.show_help;
+        // The search box is inert in menu mode: drawn but never focused, so
+        // `hjkl` reach the menu instead of the query.
+        let typing = self.vim.mode() == Mode::Insert && !self.show_help && !self.menu_mode;
         let mut click = None;
         let mut picked_command = None;
         let mut reorder_clicked = None;
+        let mut menu_clicked = None;
 
         Panel.show(ctx, &theme, |ui| {
             ui.horizontal(|ui| {
@@ -1181,6 +1484,8 @@ impl Ui for App {
                 .show(ui, |ui| {
                     if self.show_help {
                         help::show(ui, &theme, self.vim.enabled());
+                    } else if self.menu_mode {
+                        menu_clicked = self.show_menu_panel(ui, ctx);
                     } else if self.reorder_mode {
                         reorder_clicked = self.show_reorder_strip(ui, ctx);
                     } else if commands::is_command(self.query.trim()) {
@@ -1201,6 +1506,10 @@ impl Ui for App {
 
         if let Some(index) = reorder_clicked {
             self.reorder_index = index;
+        }
+
+        if let Some(index) = menu_clicked {
+            self.menu_open_or_activate(index, ctl);
         }
 
         if let Some(spec) = picked_command {
@@ -1328,5 +1637,231 @@ mod tests {
         assert!(max_right <= panel_width, "tiles overflow: {max_right}");
         let rows: std::collections::BTreeSet<i32> = rects.iter().map(|r| r.top() as i32).collect();
         assert_eq!(rows.len(), 3, "12 tiles in 5 columns should make 3 rows");
+    }
+
+    /// A minimal app for menu-logic tests: no entries, empty state, and the
+    /// given subs already loaded.
+    fn menu_test_app(subs: Vec<Sub>) -> App {
+        let mut app = App::fixture(
+            Config::default(),
+            State::fixture(&[], &[]),
+            Vec::new(),
+            Theme::new(palette::fallback(), 0.82),
+            IconCache::fixture(),
+        );
+        app.subs = subs;
+        app
+    }
+
+    /// One menu with the given items and no layout overrides.
+    fn test_sub(id: &str, title: &str, items: Vec<(&str, SubAction)>) -> Sub {
+        Sub {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            layout: None,
+            columns: None,
+            items: items
+                .into_iter()
+                .map(|(label, action)| SubItem {
+                    label: label.to_owned(),
+                    icon: None,
+                    widget: None,
+                    action,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn menu_item_count_reflects_the_current_view() {
+        let mut app = menu_test_app(vec![
+            test_sub(
+                "net",
+                "Network",
+                vec![(
+                    "restart",
+                    SubAction::Command {
+                        line: "columns 4".into(),
+                    },
+                )],
+            ),
+            test_sub("sys", "System", vec![]),
+        ]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus];
+        // The root view lists every menu.
+        assert_eq!(app.menu_item_count(), 2);
+        // Drilling into the first menu shows just its items.
+        app.menu_stack.push(MenuView::Sub(0));
+        assert_eq!(app.menu_item_count(), 1);
+    }
+
+    #[test]
+    fn menu_layout_columns_root_is_global_and_sub_can_override() {
+        let mut sub = test_sub("net", "Network", vec![]);
+        sub.layout = Some(Layout::Grid);
+        sub.columns = Some(3);
+        let mut app = menu_test_app(vec![sub]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus];
+
+        // The root view falls back to the global settings.
+        let (root_layout, root_columns) = app.menu_layout_columns();
+        assert_eq!(root_layout, app.config.layout);
+        assert_eq!(root_columns, app.columns());
+
+        // Inside the menu, its own overrides win.
+        app.menu_stack.push(MenuView::Sub(0));
+        let (layout, columns) = app.menu_layout_columns();
+        assert_eq!(layout, Layout::Grid);
+        assert_eq!(columns, 3);
+    }
+
+    #[test]
+    fn menu_command_with_subs_enters_menu_mode() {
+        let mut app = menu_test_app(vec![test_sub("net", "Network", vec![])]);
+        let mut ctl = Control::default();
+
+        app.run_command(Command::Menu, &mut ctl);
+
+        assert!(app.menu_mode);
+        assert_eq!(app.menu_stack, vec![MenuView::Menus]);
+        assert_eq!(app.menu_selected, 0);
+    }
+
+    #[test]
+    fn menu_command_with_no_subs_reports_instead_of_opening() {
+        let mut app = menu_test_app(vec![]);
+        let mut ctl = Control::default();
+
+        app.run_command(Command::Menu, &mut ctl);
+
+        assert!(app.message.is_some());
+        assert!(!app.menu_mode);
+        assert!(!ctl.should_close);
+    }
+
+    #[test]
+    fn root_view_opens_the_selected_menu() {
+        let mut app = menu_test_app(vec![
+            test_sub("net", "Network", vec![]),
+            test_sub("sys", "System", vec![]),
+        ]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(1, &mut ctl);
+
+        assert_eq!(app.menu_stack, vec![MenuView::Menus, MenuView::Sub(1)]);
+        assert_eq!(app.menu_selected, 0);
+        assert!(!ctl.should_close);
+    }
+
+    #[test]
+    fn submenu_action_drills_into_the_target_menu() {
+        let mut app = menu_test_app(vec![
+            test_sub(
+                "main",
+                "Main",
+                vec![(
+                    "more",
+                    SubAction::Submenu {
+                        menu: "advanced".into(),
+                    },
+                )],
+            ),
+            test_sub("advanced", "Advanced", vec![]),
+        ]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(0, &mut ctl);
+
+        assert_eq!(app.menu_stack.last(), Some(&MenuView::Sub(1)));
+        assert!(!ctl.should_close);
+    }
+
+    #[test]
+    fn launch_with_a_missing_id_reports_instead_of_closing() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "ghost",
+                SubAction::Launch {
+                    id: "no-such-app".into(),
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(0, &mut ctl);
+
+        assert!(app.message.is_some(), "a missing app should show a message");
+        assert!(!ctl.should_close, "a failed launch must not close");
+    }
+
+    #[test]
+    fn command_action_runs_the_line_with_or_without_the_colon() {
+        // Without the prefix (the schema's form).
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "cols",
+                SubAction::Command {
+                    line: "columns 7".into(),
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+        app.menu_open_or_activate(0, &mut ctl);
+        assert_eq!(app.config.grid_columns, 7);
+        assert!(!ctl.should_close);
+
+        // With the prefix already present.
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "cols",
+                SubAction::Command {
+                    line: ":columns 9".into(),
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+        app.menu_open_or_activate(0, &mut ctl);
+        assert_eq!(app.config.grid_columns, 9);
+    }
+
+    #[test]
+    fn command_action_tolerates_surrounding_whitespace() {
+        // A stray leading space must not produce ": columns 4" with an empty
+        // command name: `commands::parse` splits on whitespace, so prepending
+        // the prefix stays correct however the line is padded.
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "cols",
+                SubAction::Command {
+                    line: "  columns 4  ".into(),
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+        app.menu_open_or_activate(0, &mut ctl);
+        assert_eq!(app.config.grid_columns, 4);
     }
 }
