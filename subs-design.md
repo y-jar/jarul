@@ -58,8 +58,9 @@ action.type = "command"
 action.command = "..."
 ```
 
-An item is `label` + optional `icon` + optional `widget` (reserved, ignored)
-+ an action. The action fires when the item is activated.
+An item is `label` + optional `icon` + optional `widget` + an action. The
+action fires when the item is activated. `widget = "text"` is supported with
+`on_output = "widget"` (see "The crux"); it is the only widget type in v1.
 
 Action fields use **dotted keys** (`action.type = ...`), not an `[action]`
 table header: a bare `[action]` is root-level in TOML, so it would neither nest
@@ -73,7 +74,7 @@ keys nest cleanly inside each item.
 | `launch`  | `id`                                  | launches that desktop entry (matcher's id) |
 | `command` | `command` (a full `:` line)           | runs an existing `:` command as if typed   |
 | `submenu` | `menu`                                | drills into another file in `subs/`        |
-| `shell`   | `command`, `on_output`, `timeout_ms`  | runs a shell command; see "The crux"       |
+| `shell`   | `command`, `on_output`, `timeout_ms`, `refresh_ms` | runs a shell command; see "The crux" |
 
 (`config` was considered and dropped: the only runtime-settable keys are
 `layout` and `grid_columns`, both already `:` commands, so a `config` action
@@ -92,18 +93,23 @@ would just duplicate `command`.)
 
 ### Navigation (decided)
 
-- **Entry is the `:menu` command** (universal, works with `vim-bindings =
-  false`), consistent with `:reorder`. Tab is *not* load-bearing: it already
-  completes the highlighted command in command mode, and with the search box
-  always live (vim off) it is an awkward "enter menu" trigger. Tab may become
-  a vim-normal-mode-only bonus later if it proves clean there.
-- **`:menu` opens on a root view** listing every menu (a tile panel reusing
-  `tile()` and the reorder grid). This is the one point the original sketch
-  left open: with Tab ruled out, the root list is what makes *every* menu
-  reachable without new keybindings. Enter opens the selected menu; arrows/hjkl
-  move; Enter activates an item; Esc pops a level (and exits at the root).
+- **Entry is `:menu` or Tab** (both work with `vim-bindings = false`).
+  `:menu` opens on the root view listing every menu. Tab outside menu mode
+  opens the same root view with the first menu highlighted; Tab moves the
+  highlight to the next top-level menu, wrapping at the end. Enter opens the
+  highlighted menu; arrows/hjkl move; Enter activates an item; Esc pops a
+  level (and exits at the root).
+- **Tab always cycles top-level menus**, from the root or inside a submenu:
+  inside a submenu it jumps to the next top-level menu (wrapping) and resets
+  the stack to root + that menu. It never cycles items; hjkl/arrows already
+  move within a menu.
+- **Command completion keeps priority:** when the query is a `:` command, Tab
+  completes the highlighted command exactly as before. Tab is inert while
+  help, reorder, or a shell output view is open, and does nothing when no subs
+  are loaded.
 - **The search box is inert in menu mode** (drawn but never focused), so the
-  menu keys own hjkl; there is no live filtering of items in v1.
+  menu keys own hjkl; there is no live filtering of items in v1. Entering via
+  Tab keeps the current query; `:menu` still clears it via `finish_command`.
 - A `submenu` action pushes the target menu onto the same stack (drill-in);
   Esc pops. Every menu also appears in the root, so none is submenu-only.
 
@@ -151,11 +157,24 @@ observe the command*:
   **background thread**, and observes stdout (capped ~4 KB), the exit code
   (non-zero shows a failure in the message row), and `timeout_ms` (kills the
   command when it expires). It also enforces one shell action at a time.
+- **`on_output = widget`** (requires `widget = "text"`): the command supplies a
+  live text value for its menu tile. Runs only while the tile is visible in
+  the open menu view; `refresh_ms` (minimum 100, omitted = once per view
+  entry) re-runs the command on that interval. If `timeout_ms` is omitted the
+  widget run defaults to 5000 ms. Up to 4 visible widgets run at once; a
+  failed/timed-out run shows a short error/placeholder instead of opening a
+  panel. Activating a widget tile forces a refresh and does not close.
+- **`on_output = stream`**: jarul stays open and runs a long-running command;
+  stdout is shown live in the view panel (tail-capped ~4 KB, throttled
+  repaints), with capped stderr appended under a stderr heading. Esc/Enter
+  stops the group and dismisses the view. `timeout_ms` is optional total
+  lifetime; `refresh_ms` does not apply. Plain text works best; ANSI control
+  sequences are not interpreted.
 
-In both modes context is passed as **env vars** (`JARUL_SELECTION`,
-`JARUL_QUERY`, and for widgets later `JARUL_VALUE`), **never
-string-interpolated**, so selection text can't inject shell syntax. Env vars
-are the one thing that survives under `none` (set at spawn, before jarul exits).
+In all modes context is passed as **env vars** (`JARUL_SELECTION`,
+`JARUL_QUERY`), **never string-interpolated**, so selection text can't inject
+shell syntax. Env vars are the one thing that survives under `none` (set at
+spawn, before jarul exits).
 
 The trust boundary stays clean: the config file is the trust boundary (same as
 `:` commands already are), and each item opts in explicitly.
@@ -167,16 +186,18 @@ The six open questions from the original design discussion, settled:
 1. **`shell` in v1?** Yes; it is the primary use case (see "The crux").
 2. **Menu order**: alphabetical by filename (the root view lists them in this
    order). No `order` field in v1; rename files if control is ever needed.
-3. **Submenu vs Tab**: Tab was ruled out as the trigger (it already completes
-   commands); `:menu` opens a root list of every menu, and `submenu` drills
-   into any of them. No hidden/submenu-only files in v1.
+3. **Submenu vs Tab**: Tab opens the root list outside menu mode and cycles
+   top-level menus, wrapping, from the root or a submenu (`:` command
+   completion keeps priority); `:menu` opens the same root, and `submenu`
+   drills into any menu. No hidden/submenu-only files in v1.
 4. **`command` args**: a full `:` command-line string (`command = "columns 4"`),
    run through the existing parser. No `args` array.
 5. **`config` action**: dropped (redundant with `command`; see the action
    table).
-6. **Live values**: none in v1; every action is fire-and-forget or in-window.
-   "swap wifi" = static per-network items, each a `shell` action. Auto-discovery
-   is a v2 idea.
+6. **Live values**: supported opt-in through `on_output = "widget"` (text
+   value with `refresh_ms`) and `on_output = "stream"` (long-running view).
+   "swap wifi" remains static per-network items, each a `shell` action;
+   auto-discovery is still a v2 idea.
 
 Plus three review fixes to the shell design, all the same bug shape (a promise
 carried over from the pre-review "close and reopen" design that the simplified

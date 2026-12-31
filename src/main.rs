@@ -30,11 +30,13 @@ mod palette;
 mod paths;
 mod pixelate;
 mod raster;
+mod shell;
 mod state;
 mod subs;
 mod textures;
 mod ui;
 mod vim;
+mod widgets;
 
 use std::process::ExitCode;
 

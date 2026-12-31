@@ -269,6 +269,7 @@ impl Ui for Dmenu {
                         let content = Tile {
                             name: &self.options[option_index],
                             detail: None,
+                            value: None,
                             icon: None,
                             selected: position == self.selected,
                             favorite: false,

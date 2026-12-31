@@ -31,6 +31,7 @@ use crate::matcher::{rank, Scorer};
 use crate::nav::{self, Move};
 use crate::overlay::{Control, Ui};
 use crate::palette::{self, Palette};
+use crate::shell::{self, ShellRequest};
 use crate::state::State;
 use crate::subs::{self, OutputMode, Sub, SubAction, SubItem};
 use crate::ui::help;
@@ -38,6 +39,7 @@ use crate::ui::panel::{search_box, Panel};
 use crate::ui::theme::Theme;
 use crate::ui::tile::{tile, Tile, TileKind, GRID_TILE_HEIGHT, ROW_HEIGHT};
 use crate::vim::{Action, Mode, Vim};
+use crate::widgets::{WidgetKey, WidgetRuntime, WidgetSpec};
 
 /// Horizontal and vertical gap between tiles.
 const TILE_GAP: f32 = 8.0;
@@ -264,6 +266,26 @@ pub struct App {
     menu_stack: Vec<MenuView>,
     /// Index selected within the current menu view.
     menu_selected: usize,
+    /// A shell action requested by this frame's key or click activation,
+    /// spawned at the end of `update`, which has the `egui::Context` needed to
+    /// wake the loop on completion. `None` when no shell is pending.
+    pending_shell: Option<ShellRequest>,
+    /// The currently running observed shell (`message`/`view`), or `None`.
+    /// Dropping it cancels the command (see [`shell::Active`]).
+    shell: Option<shell::Active>,
+    /// Output of a `view` run (or a live `stream`), shown in place of the menu
+    /// tiles until dismissed with Esc/Enter.
+    shell_view: Option<String>,
+    /// A streaming shell requested this frame, spawned at the end of update.
+    pending_stream: Option<ShellRequest>,
+    /// The active (or just-finished) live `stream` shell, if any.
+    stream: Option<shell::Stream>,
+    /// Last stream snapshot version copied into `shell_view`.
+    stream_version: u64,
+    /// Visible-only widget runs and cached values.
+    widgets: WidgetRuntime,
+    /// Widget keys whose tiles were visible in this frame's menu view.
+    visible_widgets: Vec<WidgetKey>,
 }
 
 impl App {
@@ -286,6 +308,14 @@ impl App {
             menu_mode: false,
             menu_stack: Vec::new(),
             menu_selected: 0,
+            pending_shell: None,
+            shell: None,
+            shell_view: None,
+            pending_stream: None,
+            stream: None,
+            stream_version: 0,
+            widgets: WidgetRuntime::new(),
+            visible_widgets: Vec::new(),
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -327,6 +357,14 @@ impl App {
             menu_mode: false,
             menu_stack: Vec::new(),
             menu_selected: 0,
+            pending_shell: None,
+            shell: None,
+            shell_view: None,
+            pending_stream: None,
+            stream: None,
+            stream_version: 0,
+            widgets: WidgetRuntime::new(),
+            visible_widgets: Vec::new(),
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -504,6 +542,8 @@ impl App {
                     self.message =
                         Some("no subs configured (add *.toml to ~/.config/jarul/subs)".to_owned());
                 } else {
+                    // Drop any stale shell state from a previous session.
+                    self.reset_shell_state();
                     self.menu_mode = true;
                     self.menu_stack = vec![MenuView::Menus];
                     self.menu_selected = 0;
@@ -558,6 +598,9 @@ impl App {
                 i.key_pressed(End),
             )
         });
+        // Consume Tab up front so egui never uses it for widget focus
+        // traversal; each mode below decides what Tab means.
+        let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
 
         // Normal mode owns the typed characters; take them before the search
         // box can see them, so `j` is a move and not a letter in the query.
@@ -631,6 +674,18 @@ impl App {
         // selection, Enter opens a menu (root) or activates an item, Esc pops
         // the stack (or exits at the root).
         if self.menu_mode {
+            // A finished `view` run's output is showing: only Esc/Enter
+            // dismisses it (back to the same menu view); menu keys stay inert.
+            if self.shell_view.is_some() {
+                if escape || enter {
+                    self.shell_view = None;
+                    if self.stream.is_some() {
+                        self.message = None;
+                    }
+                    self.stream = None;
+                }
+                return;
+            }
             if escape {
                 if self.menu_stack.len() > 1 {
                     self.menu_stack.pop();
@@ -638,8 +693,14 @@ impl App {
                     self.message = None;
                 } else {
                     self.menu_mode = false;
+                    // Leaving menu mode must not leave a shell running (its
+                    // result would be invisible here) or a stale view behind.
+                    self.reset_shell_state();
                 }
                 return;
+            }
+            if tab {
+                self.cycle_top_menu();
             }
             let columns = self.menu_layout_columns().1;
             let count = self.menu_item_count();
@@ -701,7 +762,12 @@ impl App {
         }
 
         if commands::is_command(self.query.trim()) {
-            self.navigate_command_menu(ctx, up, down);
+            self.navigate_command_menu(up, down, tab);
+            return;
+        }
+
+        if tab && !self.subs.is_empty() {
+            self.enter_menu_root();
             return;
         }
 
@@ -734,7 +800,7 @@ impl App {
     }
 
     /// Up/Down move through the command menu; Tab completes the highlighted one.
-    fn navigate_command_menu(&mut self, ctx: &Context, up: bool, down: bool) {
+    fn navigate_command_menu(&mut self, up: bool, down: bool, tab: bool) {
         let count = commands::suggestions(&self.query).len();
         if count == 0 {
             return;
@@ -745,8 +811,6 @@ impl App {
         if up {
             self.selected = (self.selected + count - 1) % count;
         }
-        // Consume Tab so egui does not also move widget focus away from the box.
-        let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
         if tab {
             self.complete_highlighted_command();
         }
@@ -860,6 +924,7 @@ impl App {
                     let content = Tile {
                         name: &entry.name,
                         detail: entry.generic.as_deref(),
+                        value: None,
                         icon,
                         selected: position == *selected,
                         favorite: state.is_favorite(&entry.id),
@@ -904,6 +969,36 @@ impl App {
     }
 
     // ----------------------------------------------------------------- menus
+
+    /// Enters menu mode on the root list, keeping the current query. Used by
+    /// Tab outside menu mode; `:menu` also resets the query via
+    /// `finish_command`.
+    fn enter_menu_root(&mut self) {
+        self.reset_shell_state();
+        self.menu_mode = true;
+        self.menu_stack = vec![MenuView::Menus];
+        self.menu_selected = 0;
+    }
+
+    /// Tab's menu-mode action: cycle top-level menus, wrapping. On the root
+    /// this moves the highlight; inside a submenu it jumps to the next
+    /// top-level menu and resets to that menu's first item.
+    fn cycle_top_menu(&mut self) {
+        if self.subs.is_empty() {
+            return;
+        }
+        self.reset_shell_state();
+        match self.menu_stack.last().copied() {
+            Some(MenuView::Sub(current)) => {
+                let next = (current + 1) % self.subs.len();
+                self.menu_stack = vec![MenuView::Menus, MenuView::Sub(next)];
+                self.menu_selected = 0;
+            }
+            _ => {
+                self.menu_selected = (self.menu_selected + 1) % self.subs.len();
+            }
+        }
+    }
 
     /// The effective `(layout, columns)` for the current menu view. A sub may
     /// override the global layout and column count; the root view always uses
@@ -960,7 +1055,20 @@ impl App {
                     .get(sub_index)
                     .and_then(|sub| sub.items.get(index))
                     .cloned();
+                let menu_id = self.subs.get(sub_index).map(|sub| sub.id.clone());
                 if let Some(item) = item {
+                    if item.widget.as_deref() == Some("text") {
+                        if let (
+                            Some(menu_id),
+                            SubAction::Shell {
+                                on_output: OutputMode::Widget,
+                                ..
+                            },
+                        ) = (menu_id, &item.action)
+                        {
+                            self.widgets.refresh_now(&(menu_id, index));
+                        }
+                    }
                     self.activate_item(&item, ctl);
                 }
             }
@@ -996,6 +1104,7 @@ impl App {
                 // leave the menu stacked underneath it.
                 if self.reorder_mode || self.show_help {
                     self.menu_mode = false;
+                    self.reset_shell_state();
                 }
             }
             SubAction::Submenu { menu } => match self.subs.iter().position(|sub| sub.id == *menu) {
@@ -1003,7 +1112,10 @@ impl App {
                 None => self.message = Some(format!("no submenu named \"{menu}\"")),
             },
             SubAction::Shell {
-                command, on_output, ..
+                command,
+                on_output,
+                timeout_ms,
+                refresh_ms: _,
             } => match on_output {
                 OutputMode::None => {
                     // Fire-and-forget: the command owns its own output, side
@@ -1017,46 +1129,285 @@ impl App {
                     }
                 }
                 OutputMode::Message | OutputMode::View => {
-                    // Staying open to show a command's result needs a
-                    // background thread; that is phase C.
-                    self.message = Some("interactive shell output arrives in phase C".to_owned());
+                    // Defer the spawn to the end of `update`, which has the
+                    // `egui::Context` needed to wake the loop on completion.
+                    self.pending_shell = Some(ShellRequest {
+                        command: command.clone(),
+                        selection: item.label.clone(),
+                        query: self.query.clone(),
+                        timeout_ms: *timeout_ms,
+                        view: matches!(on_output, OutputMode::View),
+                    });
+                }
+                OutputMode::Widget => {
+                    // Refresh was triggered by menu_open_or_activate, which
+                    // has the widget key; activation never closes the menu.
+                }
+                OutputMode::Stream => {
+                    self.pending_stream = Some(ShellRequest {
+                        command: command.clone(),
+                        selection: item.label.clone(),
+                        query: self.query.clone(),
+                        timeout_ms: *timeout_ms,
+                        view: false,
+                    });
                 }
             },
         }
     }
 
+    /// Cancels any running shell and clears its transient state, so leaving
+    /// (or re-entering) menu mode never shows a stale or orphaned result.
+    /// Dropping the `Active` handle kills a live process group. The message
+    /// row goes too: a "running: …" hint or result headline belongs to the
+    /// menu session being left, and would otherwise reappear stale the next
+    /// time menu mode is entered or a command hint is shown. (The "no subs
+    /// configured" error is set on a path that does not call this, so it is
+    /// left untouched.)
+    fn reset_shell_state(&mut self) {
+        self.shell = None;
+        self.stream = None;
+        self.stream_version = 0;
+        self.pending_stream = None;
+        self.shell_view = None;
+        self.pending_shell = None;
+        self.visible_widgets.clear();
+        self.widgets.clear();
+        self.message = None;
+    }
+
+    /// Starts the observed shell requested by `request`, replacing (and so
+    /// cancelling) any shell still running. The "running: …" hint shows until
+    /// the outcome is drained.
+    fn start_shell(&mut self, request: ShellRequest, ctx: &Context) {
+        // Replacing `self.shell` drops the previous `Active`, whose `Drop`
+        // kills its process group: that is the one-shell-at-a-time cancel.
+        self.shell = None;
+        match shell::spawn_active(&request, ctx) {
+            Ok(active) => {
+                self.shell = Some(active);
+                self.message = Some(format!("running: {}", request.selection));
+                // `start_shell` runs after this frame's `Panel.show`, so ask
+                // for another frame to draw the hint now instead of waiting
+                // for the command to finish (the enforcer repaints then).
+                ctx.request_repaint();
+            }
+            Err(reason) => {
+                self.message = Some(format!("could not run the command: {reason}"));
+            }
+        }
+    }
+
+    /// Starts a live `stream` shell, replacing any one-shot shell. Opens the
+    /// view panel immediately so output appears as it arrives; Esc/Enter drops
+    /// `self.stream` and kills the group.
+    fn start_stream(&mut self, request: ShellRequest, ctx: &Context) {
+        self.shell = None;
+        self.pending_shell = None;
+        self.stream = None;
+        self.stream_version = 0;
+        self.visible_widgets.clear();
+        self.widgets.clear();
+        self.message = None;
+        match shell::spawn_stream(&request, ctx) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.shell_view = Some(String::new());
+                ctx.request_repaint();
+            }
+            Err(reason) => {
+                self.shell_view = None;
+                self.message = Some(format!("could not run the command: {reason}"));
+            }
+        }
+    }
+
+    /// Copies the latest stream snapshot into the view, or records the final
+    /// failure headline and releases the finished handle.
+    fn drain_stream(&mut self) {
+        let snapshot = {
+            let Some(stream) = self.stream.as_ref() else {
+                return;
+            };
+            stream.snapshot()
+        };
+        if snapshot.version != self.stream_version || self.shell_view.is_none() {
+            self.stream_version = snapshot.version;
+            self.shell_view = Some(snapshot.view_text());
+        }
+        if snapshot.finished {
+            if snapshot.success() {
+                self.message = None;
+            } else {
+                self.message = Some(snapshot.headline());
+            }
+            self.stream = None;
+        }
+    }
+
+    /// Builds this frame's visible widget specs and syncs the runtime.
+    fn sync_widgets(&mut self, ctx: &Context) {
+        let keys = self.visible_widgets.clone();
+        let mut specs = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(sub) = self.subs.iter().find(|sub| sub.id == key.0) else {
+                continue;
+            };
+            let Some(item) = sub.items.get(key.1) else {
+                continue;
+            };
+            if item.widget.as_deref() != Some("text") {
+                continue;
+            }
+            if let SubAction::Shell {
+                command,
+                on_output: OutputMode::Widget,
+                timeout_ms,
+                refresh_ms,
+            } = &item.action
+            {
+                specs.push(WidgetSpec {
+                    key,
+                    request: ShellRequest {
+                        command: command.clone(),
+                        selection: item.label.clone(),
+                        query: self.query.clone(),
+                        timeout_ms: *timeout_ms,
+                        view: false,
+                    },
+                    refresh_ms: *refresh_ms,
+                });
+            }
+        }
+        self.widgets.sync_visible(ctx, &specs);
+    }
+
+    /// Shows the result of a finished shell run: the message row for
+    /// `on_output = "message"`, the scrollable panel for `"view"`. Called at
+    /// the top of each frame so a completion appears in the frame it lands.
+    fn drain_shell_outcome(&mut self) {
+        let (view, outcome) = {
+            let active = match self.shell.as_ref() {
+                Some(active) => active,
+                None => return,
+            };
+            let view = active.view;
+            let outcome = {
+                // Recover from a poisoned mutex instead of bailing out: the
+                // guarded `Option<Outcome>` carries no invariant a panic could
+                // have broken, and returning every frame would strand the run.
+                let mut guard = active.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.take() {
+                    Some(outcome) => outcome,
+                    None => return,
+                }
+            };
+            (view, outcome)
+        };
+        // The run is finished, so dropping the handle is now a no-op kill.
+        self.shell = None;
+        if view {
+            self.shell_view = Some(shell::view_text(&outcome));
+            self.message = if outcome.success() {
+                None
+            } else {
+                Some(shell::headline(&outcome))
+            };
+        } else {
+            self.message = Some(shell::headline(&outcome));
+        }
+    }
+
+    /// Draws a finished `view` run's output in place of the menu tiles:
+    /// wrapped monospace text with a "go back" footer.
+    fn show_shell_output(&self, ui: &mut egui::Ui, output: &str) {
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(output)
+                    .font(FontId::monospace(12.0))
+                    .color(self.theme.text),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        let footer = if self.stream.is_some() {
+            "Esc or Enter to stop"
+        } else {
+            "Esc or Enter to go back"
+        };
+        ui.label(
+            RichText::new(footer)
+                .font(FontId::proportional(11.0))
+                .color(self.theme.muted),
+        );
+    }
+
     /// Draws the current menu view (the root list of menus, or one menu's
     /// items) and returns the index of the tile that was clicked, if any.
     fn show_menu_panel(&mut self, ui: &mut egui::Ui, ctx: &Context) -> Option<usize> {
-        // Feedback for the last activation (a missing app, a bad command, the
-        // phase-C placeholder), so the user sees why nothing seemed to happen.
+        // Feedback for the last activation, or the running shell's hint.
         if let Some(message) = &self.message {
             ui.label(RichText::new(message).color(self.theme.accent));
             ui.add_space(6.0);
         }
+        // `on_output = "view"` / `"stream"`: the command's output replaces the
+        // menu tiles until it is dismissed with Esc/Enter.
+        if let Some(output) = &self.shell_view {
+            self.visible_widgets.clear();
+            self.show_shell_output(ui, output);
+            return None;
+        }
         let (layout, columns) = self.menu_layout_columns();
-        // `(name, icon)` pairs for the current view. Cloned so the borrow of
-        // `subs` ends before the draw loop borrows the icon cache.
-        let items: Vec<(String, Option<String>)> = match self.menu_stack.last().copied() {
-            Some(MenuView::Menus) => self
-                .subs
-                .iter()
-                .map(|sub| (sub.title.clone(), Some("folder".to_owned())))
-                .collect(),
-            Some(MenuView::Sub(index)) => self
-                .subs
-                .get(index)
-                .map(|sub| {
-                    sub.items
-                        .iter()
-                        .map(|item| (item.label.clone(), item.icon.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let current_menu_id = match self.menu_stack.last().copied() {
+            Some(MenuView::Sub(index)) => self.subs.get(index).map(|sub| sub.id.clone()),
+            _ => None,
         };
+        // `(name, icon, widget value)` triples for the current view. Cloned so
+        // the borrow of `subs`/`widgets` ends before the draw loop borrows the
+        // icon cache.
+        let items: Vec<(String, Option<String>, Option<String>)> =
+            match self.menu_stack.last().copied() {
+                Some(MenuView::Menus) => self
+                    .subs
+                    .iter()
+                    .map(|sub| (sub.title.clone(), Some("folder".to_owned()), None))
+                    .collect(),
+                Some(MenuView::Sub(index)) => self
+                    .subs
+                    .get(index)
+                    .map(|sub| {
+                        let menu_id = sub.id.clone();
+                        sub.items
+                            .iter()
+                            .enumerate()
+                            .map(|(item_index, item)| {
+                                let widget_value = if item.widget.as_deref() == Some("text")
+                                    && matches!(
+                                        item.action,
+                                        SubAction::Shell {
+                                            on_output: OutputMode::Widget,
+                                            ..
+                                        }
+                                    ) {
+                                    Some(
+                                        self.widgets
+                                            .display(&(menu_id.clone(), item_index))
+                                            .to_owned(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                (item.label.clone(), item.icon.clone(), widget_value)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
         let selected = self.menu_selected.min(items.len().saturating_sub(1));
 
+        let mut visible_widgets = Vec::new();
         let App { icons, theme, .. } = self;
         let kind = match layout {
             Layout::Grid => TileKind::Grid,
@@ -1073,10 +1424,15 @@ impl App {
         ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
         for (row_number, row) in items.chunks(columns).enumerate() {
             ui.horizontal(|ui| {
-                for (column, (name, icon_name)) in row.iter().enumerate() {
+                for (column, (name, icon_name, widget_value)) in row.iter().enumerate() {
                     let index = row_number * columns + column;
                     let visible =
                         ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
+                    if visible {
+                        if let (Some(menu_id), Some(_)) = (&current_menu_id, widget_value) {
+                            visible_widgets.push((menu_id.clone(), index));
+                        }
+                    }
                     let (icon, accent) = if visible {
                         let icon = icons
                             .texture(ctx, icon_name.as_deref())
@@ -1089,6 +1445,7 @@ impl App {
                     let content = Tile {
                         name,
                         detail: None,
+                        value: widget_value.as_deref(),
                         icon,
                         selected: index == selected,
                         favorite: false,
@@ -1104,6 +1461,7 @@ impl App {
                 }
             });
         }
+        self.visible_widgets = visible_widgets;
 
         ui.add_space(10.0);
         ui.label(
@@ -1192,6 +1550,7 @@ impl App {
                     let content = Tile {
                         name: &entry.name,
                         detail: None,
+                        value: None,
                         icon,
                         selected: index == *reorder_index || dragged,
                         favorite: true,
@@ -1352,6 +1711,7 @@ impl App {
             let content = Tile {
                 name: &label,
                 detail: Some(spec.summary),
+                value: None,
                 icon: None,
                 selected: position == highlighted,
                 favorite: false,
@@ -1434,6 +1794,11 @@ impl Ui for App {
 
         self.handle_keys(ctx, ctl);
         self.refresh_if_query_changed();
+        // Show a shell result that landed since the last frame, before drawing.
+        self.drain_shell_outcome();
+        self.drain_stream();
+        self.widgets.drain();
+        self.visible_widgets.clear();
 
         let theme = self.theme;
         let search_id = Id::new(SEARCH_ID);
@@ -1531,6 +1896,20 @@ impl Ui for App {
             }
             Some(Click::ToggleFavorite(entry_index)) => self.toggle_favorite(entry_index),
             None => {}
+        }
+
+        // Widget visibility comes from this frame's menu draw; sync after the
+        // click/activation handling so widget activation refresh is included.
+        self.sync_widgets(ctx);
+
+        // Spawn the shell this frame's key or click activation asked for. At
+        // the end so both activation paths are covered and `ctx` (needed to
+        // wake the loop on completion) is in scope.
+        if let Some(request) = self.pending_shell.take() {
+            self.start_shell(request, ctx);
+        }
+        if let Some(request) = self.pending_stream.take() {
+            self.start_stream(request, ctx);
         }
     }
 }
@@ -1863,5 +2242,377 @@ mod tests {
         let mut ctl = Control::default();
         app.menu_open_or_activate(0, &mut ctl);
         assert_eq!(app.config.grid_columns, 4);
+    }
+
+    /// Injects a key press into `ctx` so `handle_keys` sees it.
+    fn press_key(ctx: &egui::Context, key: egui::Key) {
+        ctx.input_mut(|i| {
+            i.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            });
+        });
+    }
+
+    fn shell_request(command: &str, view: bool) -> ShellRequest {
+        ShellRequest {
+            command: command.to_owned(),
+            selection: "Go".to_owned(),
+            query: String::new(),
+            timeout_ms: Some(5000),
+            view,
+        }
+    }
+
+    /// Calls `drain_shell_outcome` until the shell has finished (its handle is
+    /// cleared), then returns. Panics if it does not finish in time.
+    fn drain_until_done(app: &mut App) {
+        for _ in 0..500 {
+            app.drain_shell_outcome();
+            if app.shell.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the shell did not finish in time");
+    }
+
+    #[test]
+    fn menu_shell_message_action_defers_the_spawn() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "go",
+                SubAction::Shell {
+                    command: "echo hello".into(),
+                    on_output: OutputMode::Message,
+                    timeout_ms: Some(5000),
+                    refresh_ms: None,
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(0, &mut ctl);
+
+        // The spawn is deferred, not run here: only a request is stashed.
+        let request = app.pending_shell.take().expect("a pending shell request");
+        assert_eq!(request.command, "echo hello");
+        assert!(!request.view);
+        assert_eq!(request.timeout_ms, Some(5000));
+        assert!(app.shell.is_none(), "nothing spawns until update()");
+    }
+
+    #[test]
+    fn menu_shell_view_action_sets_the_view_flag() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "go",
+                SubAction::Shell {
+                    command: "date".into(),
+                    on_output: OutputMode::View,
+                    timeout_ms: None,
+                    refresh_ms: None,
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(0, &mut ctl);
+
+        let request = app.pending_shell.take().expect("a pending shell request");
+        assert!(request.view);
+        assert_eq!(request.timeout_ms, None);
+    }
+
+    #[test]
+    fn start_shell_shows_the_running_hint() {
+        let mut app = menu_test_app(vec![]);
+        let ctx = egui::Context::default();
+
+        app.start_shell(shell_request("true", false), &ctx);
+
+        assert_eq!(app.message.as_deref(), Some("running: Go"));
+        assert!(app.shell.is_some());
+        // Let the (instant) command finish and be reaped before the test ends.
+        drain_until_done(&mut app);
+    }
+
+    #[test]
+    fn drain_message_mode_sets_the_message_row() {
+        let mut app = menu_test_app(vec![]);
+        let ctx = egui::Context::default();
+
+        app.start_shell(shell_request("echo hello", false), &ctx);
+        drain_until_done(&mut app);
+
+        assert_eq!(app.message.as_deref(), Some("hello"));
+        assert!(app.shell_view.is_none());
+        assert!(app.shell.is_none());
+    }
+
+    #[test]
+    fn drain_view_mode_fills_the_panel() {
+        let mut app = menu_test_app(vec![]);
+        let ctx = egui::Context::default();
+
+        app.start_shell(shell_request("echo hello", true), &ctx);
+        drain_until_done(&mut app);
+
+        assert_eq!(app.shell_view.as_deref(), Some("hello\n"));
+        assert!(
+            app.message.is_none(),
+            "a successful view run clears the message"
+        );
+        assert!(app.shell.is_none());
+    }
+
+    #[test]
+    fn menu_view_is_dismissed_by_enter_and_escape() {
+        let mut app = menu_test_app(vec![test_sub("main", "Main", vec![])]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        // Enter dismisses the view, back to the same menu.
+        app.shell_view = Some("hello\n".to_owned());
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Enter);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(app.shell_view.is_none());
+        assert_eq!(app.menu_stack, vec![MenuView::Menus, MenuView::Sub(0)]);
+
+        // Escape dismisses it too.
+        app.shell_view = Some("hello\n".to_owned());
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Escape);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(app.shell_view.is_none());
+    }
+
+    #[test]
+    fn menu_keys_are_inert_while_the_view_is_open() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![
+                ("a", SubAction::Launch { id: "x".into() }),
+                ("b", SubAction::Launch { id: "y".into() }),
+            ],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        app.menu_selected = 0;
+        app.shell_view = Some("hello\n".to_owned());
+        let mut ctl = Control::default();
+
+        // An arrow key must not move the selection while the view is open.
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::ArrowDown);
+        app.handle_keys(&ctx, &mut ctl);
+
+        assert_eq!(app.menu_selected, 0);
+        assert!(app.shell_view.is_some(), "the view stays until Esc/Enter");
+    }
+
+    fn test_tab_subs() -> Vec<Sub> {
+        vec![
+            test_sub("net", "Network", vec![]),
+            test_sub("sys", "System", vec![]),
+            test_sub("tools", "Tools", vec![]),
+        ]
+    }
+
+    #[test]
+    fn tab_outside_menu_opens_root_and_preserves_query() {
+        let mut app = menu_test_app(test_tab_subs());
+        app.query = "fi".to_owned();
+        app.message = Some("stale".to_owned());
+        let mut ctl = Control::default();
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Tab);
+        app.handle_keys(&ctx, &mut ctl);
+
+        assert!(app.menu_mode);
+        assert_eq!(app.menu_stack, vec![MenuView::Menus]);
+        assert_eq!(app.menu_selected, 0);
+        assert_eq!(app.query, "fi");
+        assert!(app.message.is_none());
+    }
+
+    #[test]
+    fn tab_in_root_cycles_menus_with_wrap() {
+        let mut app = menu_test_app(test_tab_subs());
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus];
+        app.menu_selected = 0;
+        let mut ctl = Control::default();
+
+        for expected in [1, 2, 0] {
+            let ctx = egui::Context::default();
+            press_key(&ctx, egui::Key::Tab);
+            app.handle_keys(&ctx, &mut ctl);
+            assert_eq!(app.menu_selected, expected);
+            assert_eq!(app.menu_stack, vec![MenuView::Menus]);
+        }
+    }
+
+    #[test]
+    fn tab_in_submenu_jumps_to_next_top_level_menu() {
+        let mut app = menu_test_app(test_tab_subs());
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        app.menu_selected = 2;
+        let mut ctl = Control::default();
+
+        for expected in [1, 2, 0] {
+            let ctx = egui::Context::default();
+            press_key(&ctx, egui::Key::Tab);
+            app.handle_keys(&ctx, &mut ctl);
+            assert_eq!(
+                app.menu_stack,
+                vec![MenuView::Menus, MenuView::Sub(expected)]
+            );
+            assert_eq!(app.menu_selected, 0);
+        }
+    }
+
+    #[test]
+    fn tab_keeps_command_completion_priority() {
+        let mut app = menu_test_app(test_tab_subs());
+        app.query = ":lay".to_owned();
+        app.selected = 0;
+        let mut ctl = Control::default();
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Tab);
+        app.handle_keys(&ctx, &mut ctl);
+
+        assert!(!app.menu_mode, "command Tab must complete, not open menus");
+        assert!(app.query.starts_with(":layout"), "query: {:?}", app.query);
+    }
+
+    #[test]
+    fn tab_is_inert_in_help_reorder_and_shell_view() {
+        let mut ctl = Control::default();
+
+        let mut helping = menu_test_app(test_tab_subs());
+        helping.show_help = true;
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Tab);
+        helping.handle_keys(&ctx, &mut ctl);
+        assert!(helping.show_help);
+        assert!(!helping.menu_mode);
+
+        let mut reordering = menu_test_app(test_tab_subs());
+        reordering.reorder_mode = true;
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Tab);
+        reordering.handle_keys(&ctx, &mut ctl);
+        assert!(reordering.reorder_mode);
+        assert!(!reordering.menu_mode);
+
+        let mut viewing = menu_test_app(test_tab_subs());
+        viewing.menu_mode = true;
+        viewing.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        viewing.shell_view = Some("out\n".to_owned());
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Tab);
+        viewing.handle_keys(&ctx, &mut ctl);
+        assert_eq!(viewing.menu_stack, vec![MenuView::Menus, MenuView::Sub(0)]);
+        assert!(viewing.shell_view.is_some());
+    }
+
+    #[test]
+    fn tab_with_no_subs_does_nothing() {
+        let mut app = menu_test_app(Vec::new());
+        let mut ctl = Control::default();
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Tab);
+        app.handle_keys(&ctx, &mut ctl);
+
+        assert!(!app.menu_mode);
+        assert!(app.menu_stack.is_empty());
+    }
+
+    fn widget_item() -> SubItem {
+        SubItem {
+            label: "Disk".to_owned(),
+            icon: None,
+            widget: Some("text".to_owned()),
+            action: SubAction::Shell {
+                command: "echo 42".to_owned(),
+                on_output: OutputMode::Widget,
+                timeout_ms: None,
+                refresh_ms: Some(2000),
+            },
+        }
+    }
+
+    #[test]
+    fn menu_widget_activation_stays_in_menu_and_defers_to_runtime() {
+        let mut app = menu_test_app(vec![test_sub("main", "Main", vec![])]);
+        app.subs[0].items.push(widget_item());
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(0, &mut ctl);
+
+        assert!(app.menu_mode);
+        assert!(app.pending_shell.is_none());
+        assert!(app.pending_stream.is_none());
+        assert!(app.shell.is_none());
+    }
+
+    #[test]
+    fn menu_stream_action_defers_spawn() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "live",
+                SubAction::Shell {
+                    command: "while true; do date; sleep 1; done".to_owned(),
+                    on_output: OutputMode::Stream,
+                    timeout_ms: None,
+                    refresh_ms: None,
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+
+        app.menu_open_or_activate(0, &mut ctl);
+
+        let request = app.pending_stream.take().expect("a pending stream request");
+        assert_eq!(request.command, "while true; do date; sleep 1; done");
+        assert!(app.shell_view.is_none());
+    }
+
+    #[test]
+    fn dismissing_a_live_stream_view_kills_the_stream() {
+        let mut app = menu_test_app(vec![test_sub("main", "Main", vec![])]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let ctx = egui::Context::default();
+        app.start_stream(shell_request("sleep 30", false), &ctx);
+        assert!(app.stream.is_some());
+        assert!(app.shell_view.is_some());
+        let mut ctl = Control::default();
+        press_key(&ctx, egui::Key::Escape);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(app.stream.is_none());
+        assert!(app.shell_view.is_none());
     }
 }

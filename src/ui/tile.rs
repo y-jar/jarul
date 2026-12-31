@@ -58,6 +58,8 @@ pub struct Tile<'a> {
     pub name: &'a str,
     /// Secondary text (e.g. the generic name), shown in rows only.
     pub detail: Option<&'a str>,
+    /// Live widget value, shown under grid labels and beside row labels.
+    pub value: Option<&'a str>,
     pub icon: Option<TextureId>,
     pub selected: bool,
     pub favorite: bool,
@@ -157,6 +159,15 @@ fn paint_grid_contents(ui: &Ui, rect: Rect, theme: &Theme, content: &Tile) {
         FontId::proportional(11.0),
         theme.text,
     );
+    if let Some(value) = content.value {
+        ui.painter().text(
+            Pos2::new(rect.center().x, icon_rect.bottom() + 27.0),
+            Align2::CENTER_CENTER,
+            truncate(value, max_chars),
+            FontId::proportional(10.0),
+            theme.muted,
+        );
+    }
 }
 
 fn paint_row_contents(ui: &Ui, rect: Rect, theme: &Theme, content: &Tile) {
@@ -166,10 +177,15 @@ fn paint_row_contents(ui: &Ui, rect: Rect, theme: &Theme, content: &Tile) {
     );
     paint_icon(ui, content.icon, icon_rect);
 
-    let label = match content.detail {
-        Some(detail) => format!("{} · {detail}", content.name),
-        None => content.name.to_owned(),
-    };
+    let mut label = content.name.to_owned();
+    if let Some(detail) = content.detail {
+        label.push_str(" · ");
+        label.push_str(detail);
+    }
+    if let Some(value) = content.value {
+        label.push_str(" · ");
+        label.push_str(value);
+    }
     ui.painter().text(
         Pos2::new(rect.left() + 56.0, rect.center().y),
         Align2::LEFT_CENTER,

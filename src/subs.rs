@@ -18,11 +18,12 @@
 //! [[item]]
 //! label = "Show time"    # required
 //! # icon = "preferences-system-time"   # optional
-//! # widget = "slider"    # reserved for future widgets; ignored for now
+//! # widget = "text"      # required for on_output = "widget"
 //! action.type = "shell"        # launch | command | submenu | shell
 //! action.command = "date"
-//! action.on_output = "message" # shell only: none | message | view
-//! action.timeout_ms = 5000     # shell only: message|view deadline; ignored under none
+//! action.on_output = "message" # shell only: none | message | view | widget | stream
+//! action.timeout_ms = 5000     # shell only: per-run/total deadline; ignored under none
+//! # action.refresh_ms = 2000   # widget only: re-run interval (>= 100)
 //! ```
 //!
 //! Action fields use dotted keys (`action.type = ...`) rather than an `[action]`
@@ -31,7 +32,7 @@
 //!
 //! # Shell action semantics
 //!
-//! The two `on_output` families behave differently, because of who is alive to
+//! The `on_output` modes behave differently, because of who is alive to
 //! observe the command:
 //!
 //! * `none`: jarul spawns the command detached (`sh -c`) and exits. It captures
@@ -41,6 +42,12 @@
 //! * `message` / `view`: jarul stays open, runs the command on a background
 //!   thread, and observes stdout (capped), the exit code (non-zero shows a
 //!   failure), and `timeout_ms` (kills the command when it expires).
+//! * `widget` (`widget = "text"`): a live text value in the item's tile. Runs
+//!   only while visible in the open menu view; `refresh_ms` re-runs it on that
+//!   interval (minimum 100 ms), and an omitted `timeout_ms` defaults to 5000 ms
+//!   per run.
+//! * `stream`: a long-running command whose stdout is shown live in the view
+//!   panel (tail-capped) until Esc/Enter or optional `timeout_ms`.
 //!
 //! See `subs-design.md` for the full rationale.
 
@@ -58,14 +65,15 @@ pub enum OutputMode {
     None,
     /// The first line of stdout (or the failure) in the message row.
     Message,
-    /// Scrollable output in a panel.
+    /// Scrollable output in a panel after the command exits.
     View,
+    /// Live text value on the item's tile; requires `widget = "text"`.
+    Widget,
+    /// Long-running command whose stdout updates a live view panel.
+    Stream,
 }
 
 /// What a menu item does when activated.
-// The menu UI dispatches every variant; `timeout_ms` is only read by the
-// phase C shell runner, hence the allow.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum SubAction {
     /// Launch the desktop entry whose stable id is `id`.
@@ -78,20 +86,21 @@ pub enum SubAction {
     Shell {
         command: String,
         on_output: OutputMode,
-        /// Deadline for `message`/`view` runs; ignored under `none`.
+        /// Deadline for `message`/`view`/`widget` runs or total `stream`
+        /// lifetime; ignored under `none`.
         timeout_ms: Option<u64>,
+        /// Widget re-run interval in milliseconds (>= 100); widget only.
+        refresh_ms: Option<u64>,
     },
 }
 
 /// One entry in a menu.
-// The menu UI reads label/icon/action; `widget` stays unread by design until
-// widgets land, hence the allow.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct SubItem {
     pub label: String,
     pub icon: Option<String>,
-    /// Reserved for future widgets; parsed and ignored for now.
+    /// Widget display type; currently only `Some("text")`, valid with
+    /// `on_output = "widget"`.
     pub widget: Option<String>,
     pub action: SubAction,
 }
@@ -222,6 +231,35 @@ fn parse_item(item: &toml::Table) -> Result<SubItem, String> {
         Some(action) => parse_action(action)?,
         None => return Err("missing action; each item needs an action.type field".to_owned()),
     };
+    match &action {
+        SubAction::Shell {
+            on_output: OutputMode::Widget,
+            ..
+        } => match widget.as_deref() {
+            Some("text") => {}
+            Some(other) => {
+                return Err(format!(
+                    "unsupported widget `{other}` (only \"text\" is supported)"
+                ))
+            }
+            None => return Err("on_output = \"widget\" requires widget = \"text\"".to_owned()),
+        },
+        _ => {
+            if widget.is_some() {
+                return Err("`widget` is only valid with on_output = \"widget\"".to_owned());
+            }
+        }
+    }
+    if let SubAction::Shell {
+        on_output,
+        refresh_ms: Some(_),
+        ..
+    } = &action
+    {
+        if !matches!(on_output, OutputMode::Widget) {
+            return Err("`refresh_ms` is only valid with on_output = \"widget\"".to_owned());
+        }
+    }
     Ok(SubItem {
         label,
         icon,
@@ -251,8 +289,13 @@ fn parse_action(action: &toml::Table) -> Result<SubAction, String> {
                     Some("none") => OutputMode::None,
                     Some("message") => OutputMode::Message,
                     Some("view") => OutputMode::View,
+                    Some("widget") => OutputMode::Widget,
+                    Some("stream") => OutputMode::Stream,
                     _ => {
-                        return Err("`on_output` must be \"none\", \"message\", or \"view\"".into())
+                        return Err(
+                            "`on_output` must be \"none\", \"message\", \"view\", \"widget\", or \"stream\""
+                                .into(),
+                        )
                     }
                 },
             };
@@ -263,10 +306,19 @@ fn parse_action(action: &toml::Table) -> Result<SubAction, String> {
                     _ => return Err("`timeout_ms` must be a non-negative integer".into()),
                 },
             };
+            let refresh_ms = match action.get("refresh_ms") {
+                None => None,
+                Some(value) => match value.as_integer() {
+                    Some(n) if n >= 100 => Some(n as u64),
+                    Some(_) => return Err("`refresh_ms` must be at least 100 ms".into()),
+                    None => return Err("`refresh_ms` must be an integer".into()),
+                },
+            };
             Ok(SubAction::Shell {
                 command,
                 on_output,
                 timeout_ms,
+                refresh_ms,
             })
         }
         other => Err(format!(
@@ -320,8 +372,6 @@ pub fn validate(menus: &[Sub]) -> Vec<String> {
 /// Read every `~/.config/jarul/subs/*.toml` in filename order. A missing
 /// directory is not an error (there are simply no menus); a malformed file is
 /// reported on stderr and skipped.
-// Wired into `App` in Phase B; unused until then.
-#[allow(dead_code)]
 pub fn load() -> Vec<Sub> {
     let Some(dir) = paths::subs_dir() else {
         return Vec::new();
@@ -553,6 +603,80 @@ action.menu = "net-advanced"
         let (sub, notes) = Sub::parse("[menu]\ntitle = \"X\"\nlayout = \"wat\"\n", "x");
         assert!(sub.is_none());
         assert!(notes[0].contains("layout"), "{notes:?}");
+    }
+
+    #[test]
+    fn widget_and_stream_modes_parse() {
+        let text = r#"
+[menu]
+title = "Live"
+
+[[item]]
+label = "Disk"
+widget = "text"
+action.type = "shell"
+action.command = "df -h /"
+action.on_output = "widget"
+action.refresh_ms = 2000
+
+[[item]]
+label = "Memory"
+action.type = "shell"
+action.command = "top -b"
+action.on_output = "stream"
+action.timeout_ms = 10000
+"#;
+        let (sub, notes) = Sub::parse(text, "live");
+        assert!(notes.is_empty(), "{notes:?}");
+        let sub = sub.expect("valid menu");
+        assert_eq!(sub.items[0].widget.as_deref(), Some("text"));
+        match &sub.items[0].action {
+            SubAction::Shell {
+                on_output,
+                refresh_ms,
+                ..
+            } => {
+                assert_eq!(*on_output, OutputMode::Widget);
+                assert_eq!(*refresh_ms, Some(2000));
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+        assert!(matches!(
+            &sub.items[1].action,
+            SubAction::Shell {
+                on_output: OutputMode::Stream,
+                refresh_ms: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn widget_configuration_errors_are_reported() {
+        let missing = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\naction.type = \"shell\"\naction.command = \"x\"\naction.on_output = \"widget\"\n";
+        let (sub, notes) = Sub::parse(missing, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("requires widget"), "{notes:?}");
+
+        let unsupported = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\nwidget = \"bar\"\naction.type = \"shell\"\naction.command = \"x\"\naction.on_output = \"widget\"\n";
+        let (sub, notes) = Sub::parse(unsupported, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("unsupported widget"), "{notes:?}");
+
+        let misplaced = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\nwidget = \"text\"\naction.type = \"shell\"\naction.command = \"x\"\naction.on_output = \"message\"\n";
+        let (sub, notes) = Sub::parse(misplaced, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("only valid"), "{notes:?}");
+
+        let too_fast = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\nwidget = \"text\"\naction.type = \"shell\"\naction.command = \"x\"\naction.on_output = \"widget\"\naction.refresh_ms = 99\n";
+        let (sub, notes) = Sub::parse(too_fast, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("at least 100"), "{notes:?}");
+
+        let misplaced_refresh = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\naction.type = \"shell\"\naction.command = \"x\"\naction.on_output = \"view\"\naction.refresh_ms = 2000\n";
+        let (sub, notes) = Sub::parse(misplaced_refresh, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("refresh_ms"), "{notes:?}");
     }
 
     #[test]
