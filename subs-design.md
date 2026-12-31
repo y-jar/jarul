@@ -1,8 +1,9 @@
 # jarul "subs": design notes
 
-Captured 2026-12-29 from a design discussion. **Not implemented yet.** This
-extends and partially supersedes `plan.md` §6.2 and SPEC §15 (notably the
-`menus/` → `subs/` rename below).
+Captured 2026-12-29 from a design discussion; Phase A (schema, parser, loader)
+landed 2026-12-30, with the menu UI and shell runner to follow. This extends
+and partially supersedes `plan.md` §6.2 and SPEC §15 (notably the `menus/` →
+`subs/` rename below).
 
 ## What subs are for
 
@@ -51,24 +52,30 @@ title = "Network"     # required: display name
 [[item]]
 label = "Show time"   # required
 # icon = "preferences-system-time"   # optional
-[action]
-type = "command"
-command = "..."
+action.type = "command"
+action.command = "..."
 ```
 
 An item is `label` + optional `icon` + optional `widget` (reserved, ignored)
-+ an `[action]`. The action fires when the item is activated.
++ an action. The action fires when the item is activated.
+
+Action fields use **dotted keys** (`action.type = ...`), not an `[action]`
+table header: a bare `[action]` is root-level in TOML, so it would neither nest
+under the item nor survive a second `[[item]]` (duplicate-key error). Dotted
+keys nest cleanly inside each item.
 
 ### The four v1 action types (built-in registry, enum dispatch)
 
-| `type`    | fields             | does                                        |
-|-----------|--------------------|---------------------------------------------|
-| `launch`  | `id`               | launches that desktop entry (matcher's id)  |
-| `config`  | `key`, `value`     | sets a config key (session vs persist: TBD) |
-| `command` | `command`, `args`  | runs an existing `:` command                |
-| `submenu` | `menu`             | drills into another file in `subs/`         |
+| `type`    | fields                                | does                                       |
+|-----------|---------------------------------------|--------------------------------------------|
+| `launch`  | `id`                                  | launches that desktop entry (matcher's id) |
+| `command` | `command` (a full `:` line)           | runs an existing `:` command as if typed   |
+| `submenu` | `menu`                                | drills into another file in `subs/`        |
+| `shell`   | `command`, `on_output`, `timeout_ms`  | runs a shell command; see "The crux"       |
 
-A fifth type, `shell`, is needed for the real use cases — see the crux.
+(`config` was considered and dropped: the only runtime-settable keys are
+`layout` and `grid_columns`, both already `:` commands, so a `config` action
+would just duplicate `command`.)
 
 ### Loading & tracking
 
@@ -81,13 +88,18 @@ A fifth type, `shell`, is needed for the real use cases — see the crux.
 - The app never writes these files; they are user-authored config, sitting in
   `.config/` (yours), unlike favorites which live in `.local/state/` (jarul's).
 
-### Navigation (sketch)
+### Navigation (decided)
 
-- Tab (searchbar focused) enters menu mode and shows the current menu as a
-  tile panel (reusing `tile()`); Tab cycles to the next menu; arrows/hjkl move
-  the selection; Enter activates; Esc exits.
-- A `submenu` action pushes the target menu onto a stack (drill-in); Esc/Back
-  pops. Parallels `navigate_command_menu` (app.rs) but renders a panel.
+- **Entry is the `:menu` command** (universal, works with `vim-bindings =
+  false`), consistent with `:reorder`. Tab is *not* load-bearing: it already
+  completes the highlighted command in command mode, and with the search box
+  always live (vim off) it is an awkward "enter menu" trigger. Tab may become
+  a vim-normal-mode-only bonus later if it proves clean there.
+- Menu mode shows the current menu as a tile panel (reusing `tile()` and the
+  reorder grid); arrows/hjkl move the selection; Enter activates; Esc exits.
+- **The search box is inert in menu mode**, mirroring reorder mode's key
+  handling exactly (no live filtering of items in v1).
+- A `submenu` action pushes the target menu onto a stack (drill-in); Esc pops.
 
 ## Reusable pieces from the favorites-reorder feature (NOTE 2026-12-30)
 
@@ -117,35 +129,50 @@ columns, clear-favorites, quit). So **to serve the actual goal, subs v1 must
 include a `shell` action.** plan.md deferred shell actions to post-v1 on the
 assumption the built-ins would suffice; for wifi/time they don't.
 
-**Recommendation: pull `shell` into subs v1.** Its design is already final in
-plan.md §6.2 and needs no new thought:
-- command run via `sh -c`, on a **background thread** (UI stays responsive for
-  user-paced things like `slurp`);
-- context passed as **env vars** (`JARUL_SELECTION`, `JARUL_QUERY`, and for
-  widgets later `JARUL_VALUE`) — **never string-interpolated**, so selection
-  text can't inject shell syntax;
-- `on_output = none | message | view` (view reuses the help-panel shape);
-- `timeout_ms`, output capped (~4 KB), exit code checked;
-- **one shell action at a time**; triggering another cancels the first;
-- jarul **closes while a shell action runs** and reopens to deliver the result
-  (avoids two overlapping layer-shell surfaces).
+**Decision: `shell` is in subs v1.** The design was revised during review
+(plan.md §6.2's "close while running and reopen" was dropped: `ctl.close()` is
+process exit, so there is no reopen, and `message`/`view` need jarul alive to
+show a result anyway). The final model has two modes, split by *who is alive to
+observe the command*:
 
-This also keeps the trust boundary clean: the config file is the trust
-boundary (same as `:` commands already are), and each item opts in explicitly.
+- **`on_output = none`**: jarul spawns the command detached (`sh -c`, the
+  launch.rs `process_group(0)` + null-stdio pattern) and exits. It observes
+  **nothing**: no stdout, no exit code, no `timeout_ms`, no one-at-a-time
+  tracking. The command is fully responsible for its own output, side effects,
+  and failure reporting. (Setting `timeout_ms` alongside `none` is warned about
+  at load: there is nothing left to enforce it.)
+- **`on_output = message | view`**: jarul stays open, runs the command on a
+  **background thread**, and observes stdout (capped ~4 KB), the exit code
+  (non-zero shows a failure in the message row), and `timeout_ms` (kills the
+  command when it expires). It also enforces one shell action at a time.
 
-## Open questions (to settle when we build subs)
+In both modes context is passed as **env vars** (`JARUL_SELECTION`,
+`JARUL_QUERY`, and for widgets later `JARUL_VALUE`), **never
+string-interpolated**, so selection text can't inject shell syntax. Env vars
+are the one thing that survives under `none` (set at spawn, before jarul exits).
 
-1. **Confirm `shell` in v1?** (recommended yes — it's the primary use case.)
-2. **Tab order**: alphabetical by filename (simple, deterministic), or an
-   explicit `order = N` field in `[menu]`?
-3. **Submenu vs Tab**: is every file a Tab-cycle menu (and `submenu` just
-   drills into any of them), or can a file be marked submenu-only (hidden from
-   Tab)? Leaning "all files are Tab menus" for simplicity.
-4. **`command` args**: allow `command = "columns", args = ["8"]`, or bare
-   command names only?
-5. **`config` action**: session-only (like `:layout`), or persist to
-   `config.toml`? Leaning session-only (a menu tap shouldn't silently rewrite
-   your config).
-6. **Live values**: should an item fetch current state on open (e.g. current
-   wifi SSID) or is every action fire-and-forget? Matters for "swap wifi"
-   (needs a network list) vs "restart wifi" (fire-and-forget).
+The trust boundary stays clean: the config file is the trust boundary (same as
+`:` commands already are), and each item opts in explicitly.
+
+## Resolved decisions (2026-12-30)
+
+The six open questions from the original design discussion, settled:
+
+1. **`shell` in v1?** Yes; it is the primary use case (see "The crux").
+2. **Tab order**: alphabetical by filename. No `order` field in v1; rename
+   files if control is ever needed.
+3. **Submenu vs Tab**: every file is a cycle menu; `submenu` drills into any
+   of them. No hidden/submenu-only files in v1.
+4. **`command` args**: a full `:` command-line string (`command = "columns 4"`),
+   run through the existing parser. No `args` array.
+5. **`config` action**: dropped (redundant with `command`; see the action
+   table).
+6. **Live values**: none in v1; every action is fire-and-forget or in-window.
+   "swap wifi" = static per-network items, each a `shell` action. Auto-discovery
+   is a v2 idea.
+
+Plus three review fixes to the shell design, all the same bug shape (a promise
+carried over from the pre-review "close and reopen" design that the simplified
+model cannot keep): `timeout_ms`, exit-code checking, and one-at-a-time all
+scope to `message|view` only. Under `none` the command owns its own output,
+side effects, failures, and lifecycle.

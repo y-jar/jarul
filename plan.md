@@ -355,6 +355,15 @@ top.
 
 ### 6.2 Tab menus / submenus with callable functions
 
+> **Superseded by `subs-design.md` (2026-12-30).** The directory is
+> `~/.config/jarul/subs/` (not `menus/`), the schema uses dotted keys (a bare
+> `[action]` header is root-level TOML and collides across items), and the
+> shell model was revised to two modes (`none` = detach + close, observing
+> nothing; `message`/`view` = stay open and observe stdout, exit code, and
+> timeout). The "close while running and reopen" idea below was dropped:
+> `ctl.close()` is process exit, so there is no reopen. Read `subs-design.md`
+> for the authoritative design.
+
 - DECIDED storage: a directory. Every `~/.config/jarul/menus/*.toml` is one
   menu; each file declares its own options, layout, inputs, outputs, used only
   if needed.
