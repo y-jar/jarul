@@ -31,6 +31,7 @@ mod paths;
 mod pixelate;
 mod raster;
 mod state;
+mod subs;
 mod textures;
 mod ui;
 mod vim;
