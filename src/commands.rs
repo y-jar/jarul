@@ -48,6 +48,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "remove every favorite",
     },
     CommandSpec {
+        name: "reorder",
+        aliases: &[],
+        usage: "reorder",
+        summary: "drag favorites (or h/l) into a new order",
+    },
+    CommandSpec {
         name: "quit",
         aliases: &["q"],
         usage: "quit",
@@ -62,6 +68,7 @@ pub enum Command {
     SetLayout(Layout),
     SetColumns(u32),
     ClearFavorites,
+    Reorder,
     Quit,
 }
 
@@ -111,6 +118,7 @@ fn build(name: &str, argument: Option<&str>) -> Result<Command, CommandError> {
             _ => Err(usage_error()),
         },
         "clear-favorites" => Ok(Command::ClearFavorites),
+        "reorder" => Ok(Command::Reorder),
         "quit" => Ok(Command::Quit),
         other => unreachable!("command `{other}` is in COMMANDS but not handled in build()"),
     }

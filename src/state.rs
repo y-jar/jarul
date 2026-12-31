@@ -126,6 +126,19 @@ impl State {
         }
     }
 
+    /// Moves the favorite at index `from` to index `to`, reordering the list
+    /// and saving. An out-of-range `from` is a no-op; `to` is clamped to the
+    /// last position; `from == to` does nothing.
+    pub fn move_favorite(&mut self, from: usize, to: usize) {
+        if from >= self.pins.len() || from == to {
+            return;
+        }
+        let to = to.min(self.pins.len() - 1);
+        let id = self.pins.remove(from);
+        self.pins.insert(to, id);
+        self.save_pins();
+    }
+
     /// How many times `id` has been launched.
     pub fn usage(&self, id: &str) -> u64 {
         self.usage.get(id).copied().unwrap_or(0)
@@ -188,6 +201,38 @@ mod tests {
         };
         state.clear_favorites();
         assert!(state.favorites().is_empty());
+    }
+
+    #[test]
+    fn move_favorite_reorders_and_clamps() {
+        let mut state = State {
+            pins: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+            usage: BTreeMap::new(),
+            state_dir: None,
+        };
+        // Move first to last, then back.
+        state.move_favorite(0, 2);
+        assert_eq!(
+            state.favorites(),
+            &["b".to_owned(), "c".to_owned(), "a".to_owned()]
+        );
+        state.move_favorite(2, 0);
+        assert_eq!(
+            state.favorites(),
+            &["a".to_owned(), "b".to_owned(), "c".to_owned()]
+        );
+        // Out-of-range `from` is a no-op.
+        state.move_favorite(5, 0);
+        assert_eq!(
+            state.favorites(),
+            &["a".to_owned(), "b".to_owned(), "c".to_owned()]
+        );
+        // `to` clamps to the last index.
+        state.move_favorite(0, 99);
+        assert_eq!(
+            state.favorites(),
+            &["b".to_owned(), "c".to_owned(), "a".to_owned()]
+        );
     }
 
     #[test]

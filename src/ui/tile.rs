@@ -74,12 +74,20 @@ pub fn truncate(text: &str, max: usize) -> String {
     out
 }
 
-/// Allocates `size`, paints the tile and returns its click response.
+/// Allocates `size`, paints the tile and returns its response.
 ///
-/// The caller decides what clicks mean (launch on primary, favorite on
-/// secondary) and whether to scroll the response into view.
-pub fn tile(ui: &mut Ui, kind: TileKind, size: Vec2, theme: &Theme, content: &Tile) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+/// `sense` decides what the tile reacts to: `click` for launch/favorite, or
+/// `click_and_drag` for the reorder strip. The caller decides what clicks mean
+/// and whether to scroll the response into view.
+pub fn tile(
+    ui: &mut Ui,
+    kind: TileKind,
+    size: Vec2,
+    theme: &Theme,
+    content: &Tile,
+    sense: Sense,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     if !ui.is_rect_visible(rect) {
         return response;
     }

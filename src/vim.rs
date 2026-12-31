@@ -32,6 +32,8 @@ pub enum Action {
     },
     /// Return to typing with the search box pre-filled with `:`.
     EnterCommand,
+    /// Enter favorites reorder mode (the `x p` chord, normal mode only).
+    EnterReorderMode,
     ShowHelp,
     Close,
 }
@@ -40,8 +42,8 @@ pub enum Action {
 pub struct Vim {
     enabled: bool,
     mode: Mode,
-    /// True after a first `g`, waiting for the second to complete `gg`.
-    pending_g: bool,
+    /// First key of a pending two-key chord: `g` (for `gg`) or `x` (for `x p`).
+    pending: Option<char>,
 }
 
 impl Vim {
@@ -49,7 +51,7 @@ impl Vim {
         Vim {
             enabled,
             mode: Mode::Insert,
-            pending_g: false,
+            pending: None,
         }
     }
 
@@ -63,7 +65,7 @@ impl Vim {
 
     /// Handles `Esc`: Insert becomes Normal; Normal (or vim off) closes.
     pub fn on_escape(&mut self) -> Action {
-        self.pending_g = false;
+        self.pending = None;
         if self.enabled && self.mode == Mode::Insert {
             self.mode = Mode::Normal;
             Action::None
@@ -76,7 +78,7 @@ impl Vim {
     /// or when the user clicks the search box).
     pub fn enter_insert(&mut self) {
         self.mode = Mode::Insert;
-        self.pending_g = false;
+        self.pending = None;
     }
 
     /// Handles one typed character. Only meaningful in Normal mode; in Insert
@@ -86,10 +88,13 @@ impl Vim {
             return Action::None;
         }
 
-        if self.pending_g {
-            self.pending_g = false;
-            if ch == 'g' {
-                return Action::Move(Move::First);
+        if let Some(first) = self.pending.take() {
+            match (first, ch) {
+                ('g', 'g') => return Action::Move(Move::First),
+                ('x', 'p') => return Action::EnterReorderMode,
+                // Not a recognized continuation: cancel the chord and fall
+                // through so `ch` is handled normally (e.g. `x j` moves down).
+                _ => {}
             }
         }
 
@@ -106,7 +111,11 @@ impl Vim {
             '?' => Action::ShowHelp,
             'q' => Action::Close,
             'g' => {
-                self.pending_g = true;
+                self.pending = Some('g');
+                Action::None
+            }
+            'x' => {
+                self.pending = Some('x');
                 Action::None
             }
             _ => Action::None,
@@ -180,6 +189,22 @@ mod tests {
     #[test]
     fn f_toggles_favorite() {
         assert_eq!(normal().on_char('f'), Action::ToggleFavorite);
+    }
+
+    #[test]
+    fn x_p_enters_reorder_mode_and_stays_normal() {
+        let mut vim = normal();
+        assert_eq!(vim.on_char('x'), Action::None);
+        assert_eq!(vim.on_char('p'), Action::EnterReorderMode);
+        // Reorder mode is a normal-mode sub-state; vim stays in Normal.
+        assert_eq!(vim.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn x_then_other_key_cancels_chord() {
+        let mut vim = normal();
+        vim.on_char('x');
+        assert_eq!(vim.on_char('j'), Action::Move(Move::Down));
     }
 
     #[test]

@@ -32,12 +32,23 @@ const CONTEXTS: &[&str] = &["apps", "categories"];
 /// Number of icon decodes between `malloc_trim` calls; trimming after every
 /// icon is needlessly expensive on the first frame.
 const TRIM_BATCH: usize = 16;
+/// Downsample sizes for the pixelated drag indicator, fine to coarse. Each
+/// icon gets one nearest-filtered texture per size; magnifying the coarse ones
+/// gives the big-pixel "this tile is being moved" look.
+///
+/// `pub` so the reorder drag's ramp length (`crate::app`'s `LADDER_STEPS`) is
+/// derived from this array rather than duplicating its length: the two can
+/// then never drift out of sync.
+pub const PIXEL_LADDER: [usize; 3] = [16, 8, 4];
 
 /// Loads icons on first use and keeps their textures; failed lookups are
 /// remembered so they are not retried every frame.
 pub struct IconCache {
     theme: Option<String>,
     textures: HashMap<String, egui::TextureHandle>,
+    /// Pixelated versions of each loaded icon, one per [`PIXEL_LADDER`] entry
+    /// (fine to coarse), for the reorder drag indicator.
+    pixelated: HashMap<String, Vec<egui::TextureHandle>>,
     /// The "vibe" color of each loaded icon; `None` for colorless icons.
     accents: HashMap<String, Option<egui::Color32>>,
     failed: HashSet<String>,
@@ -51,6 +62,7 @@ impl IconCache {
         IconCache {
             theme: theme.or_else(gtk_icon_theme),
             textures: HashMap::new(),
+            pixelated: HashMap::new(),
             accents: HashMap::new(),
             failed: HashSet::new(),
             loads_since_trim: 0,
@@ -63,6 +75,7 @@ impl IconCache {
         IconCache {
             theme: None,
             textures: HashMap::new(),
+            pixelated: HashMap::new(),
             accents: HashMap::new(),
             failed: HashSet::new(),
             loads_since_trim: 0,
@@ -78,14 +91,23 @@ impl IconCache {
         image: egui::ColorImage,
         accent: Option<egui::Color32>,
     ) {
+        let ladder = build_ladder(ctx, name, &image);
         let texture = ctx.load_texture(name.to_owned(), image, egui::TextureOptions::LINEAR);
         self.textures.insert(name.to_owned(), texture);
+        self.pixelated.insert(name.to_owned(), ladder);
         self.accents.insert(name.to_owned(), accent);
     }
 
     /// The highlight color for an already loaded icon (see [`crate::accent`]).
     pub fn accent(&self, icon: Option<&str>) -> Option<egui::Color32> {
         self.accents.get(icon?).copied().flatten()
+    }
+
+    /// The pixelated versions of an already loaded icon, fine to coarse (see
+    /// [`PIXEL_LADDER`]). `None` for icons that failed to load or are not yet
+    /// loaded. Used by the reorder drag indicator.
+    pub fn pixelated_ladder(&self, icon: Option<&str>) -> Option<&[egui::TextureHandle]> {
+        self.pixelated.get(icon?).map(Vec::as_slice)
     }
 
     /// Returns the texture for a desktop-entry icon name or absolute path.
@@ -104,9 +126,12 @@ impl IconCache {
                     let accent = crate::accent::dominant_accent(&rgba_bytes(&image))
                         .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
                     self.accents.insert(name.to_owned(), accent);
+                    // Built before `image` is moved into the normal texture.
+                    let ladder = build_ladder(ctx, name, &image);
                     let texture =
                         ctx.load_texture(name.to_owned(), image, egui::TextureOptions::LINEAR);
                     self.textures.insert(name.to_owned(), texture);
+                    self.pixelated.insert(name.to_owned(), ladder);
                     // Decoding a large icon allocates its full size before
                     // thumbnailing; give those pages back in batches.
                     self.loads_since_trim += 1;
@@ -128,6 +153,66 @@ impl IconCache {
 /// The image's pixels as plain RGBA8 bytes.
 fn rgba_bytes(image: &egui::ColorImage) -> Vec<u8> {
     image.pixels.iter().flat_map(|p| p.to_array()).collect()
+}
+
+/// Loads one nearest-filtered texture per [`PIXEL_LADDER`] size. The names are
+/// namespaced with `#pixel<size>` so they never collide with the source icon.
+fn build_ladder(
+    ctx: &egui::Context,
+    name: &str,
+    image: &egui::ColorImage,
+) -> Vec<egui::TextureHandle> {
+    PIXEL_LADDER
+        .iter()
+        .map(|&size| {
+            let small = downsample(image, size);
+            ctx.load_texture(
+                format!("{name}#pixel{size}"),
+                small,
+                egui::TextureOptions::NEAREST,
+            )
+        })
+        .collect()
+}
+
+/// Averages `image` down to a `size`x`size` grid of block averages.
+///
+/// Block averaging (rather than nearest sampling) keeps the colors clean while
+/// still reading as big pixels once the tiny texture is magnified with the
+/// nearest filter. Used only by the reorder drag indicator.
+fn downsample(image: &egui::ColorImage, size: usize) -> egui::ColorImage {
+    let src_w = image.size[0].max(1);
+    let src_h = image.size[1].max(1);
+    let mut pixels = vec![egui::Color32::TRANSPARENT; size * size];
+    for oy in 0..size {
+        for ox in 0..size {
+            let x0 = ox * src_w / size;
+            let x1 = (((ox + 1) * src_w) / size).max(x0 + 1).min(src_w);
+            let y0 = oy * src_h / size;
+            let y1 = (((oy + 1) * src_h) / size).max(y0 + 1).min(src_h);
+            let (mut r, mut g, mut b, mut a, mut count) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let [pr, pg, pb, pa] = image.pixels[sy * src_w + sx].to_srgba_unmultiplied();
+                    r += pr as u64;
+                    g += pg as u64;
+                    b += pb as u64;
+                    a += pa as u64;
+                    count += 1;
+                }
+            }
+            // Every block covers at least one source pixel; `.max(1)` just
+            // keeps the division total.
+            let n = count.max(1);
+            pixels[oy * size + ox] = egui::Color32::from_rgba_unmultiplied(
+                (r / n) as u8,
+                (g / n) as u8,
+                (b / n) as u8,
+                (a / n) as u8,
+            );
+        }
+    }
+    egui::ColorImage::new([size, size], pixels)
 }
 
 // ------------------------------------------------------------------ loading
@@ -433,5 +518,39 @@ mod tests {
     #[test]
     fn broken_svg_is_rejected() {
         assert!(render_svg(b"not an svg").is_none());
+    }
+
+    #[test]
+    fn downsample_averages_quadrants() {
+        let mut pixels = vec![egui::Color32::from_rgb(0, 0, 255); 16];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let (x, y) = ((i % 4) as isize, (i / 4) as isize);
+            if x < 2 && y < 2 {
+                *pixel = egui::Color32::from_rgb(255, 0, 0);
+            }
+        }
+        let image = egui::ColorImage::new([4, 4], pixels);
+        let small = downsample(&image, 2);
+        assert_eq!(small.size, [2, 2]);
+        // Top-left quadrant averages to red, the rest stay blue.
+        assert_eq!(small.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+        assert_eq!(small.pixels[1], egui::Color32::from_rgb(0, 0, 255));
+        assert_eq!(small.pixels[3], egui::Color32::from_rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn pixelated_ladder_is_built_alongside_the_texture() {
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::fixture();
+        let image = egui::ColorImage::new([8, 8], vec![egui::Color32::from_rgb(10, 20, 30); 64]);
+        cache.insert_fixture(&ctx, "widget", image, None);
+        let ladder = cache
+            .pixelated_ladder(Some("widget"))
+            .expect("ladder exists");
+        assert_eq!(ladder.len(), PIXEL_LADDER.len());
+        assert_eq!(ladder[0].size(), [PIXEL_LADDER[0], PIXEL_LADDER[0]]);
+        assert_eq!(ladder[2].size(), [PIXEL_LADDER[2], PIXEL_LADDER[2]]);
+        assert!(cache.pixelated_ladder(Some("missing")).is_none());
+        assert!(cache.pixelated_ladder(None).is_none());
     }
 }

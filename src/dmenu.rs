@@ -195,7 +195,11 @@ impl Dmenu {
                 self.focus_search = true;
             }
             Action::Close => ctl.close(),
-            Action::None | Action::ToggleFavorite | Action::EnterCommand | Action::ShowHelp => {}
+            Action::None
+            | Action::ToggleFavorite
+            | Action::EnterCommand
+            | Action::ShowHelp
+            | Action::EnterReorderMode => {}
         }
     }
 }
@@ -271,7 +275,14 @@ impl Ui for Dmenu {
                             accent: theme.accent,
                         };
                         let size = Vec2::new(ui.available_width(), TEXT_ROW_HEIGHT);
-                        let response = tile(ui, TileKind::Text, size, &theme, &content);
+                        let response = tile(
+                            ui,
+                            TileKind::Text,
+                            size,
+                            &theme,
+                            &content,
+                            egui::Sense::click(),
+                        );
                         if response.clicked() {
                             chosen = Some(option_index);
                         }
