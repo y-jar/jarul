@@ -1,7 +1,8 @@
 # jarul "subs": design notes
 
 Captured 2026-12-29 from a design discussion; Phase A (schema, parser, loader)
-landed 2026-12-30, with the menu UI and shell runner to follow. This extends
+landed 2026-12-30, and Phase B (menu UI, navigation, activation) landed
+2026-12-31; the shell runner (Phase C) is still to follow. This extends
 and partially supersedes `plan.md` §6.2 and SPEC §15 (notably the `menus/` →
 `subs/` rename below).
 
@@ -16,7 +17,8 @@ layer on top of the launcher — **not** a full control panel or dashboard.
 
 1. **Directory**: `~/.config/jarul/subs/` (renamed from plan.md's `menus/`).
    One `.toml` file per menu. The filename without extension is the menu's
-   **id** (used for Tab ordering and `submenu` cross-references).
+   **id** (used for `submenu` cross-references; menus are listed in the root
+   view sorted by filename).
 2. **Declarative TOML, not a scripting language.** Lua was considered and
    dropped. Embedding a VM re-introduces memory + a dependency + sandboxing
    burden, directly against the software-rasterizer migration's goals
@@ -95,11 +97,15 @@ would just duplicate `command`.)
   completes the highlighted command in command mode, and with the search box
   always live (vim off) it is an awkward "enter menu" trigger. Tab may become
   a vim-normal-mode-only bonus later if it proves clean there.
-- Menu mode shows the current menu as a tile panel (reusing `tile()` and the
-  reorder grid); arrows/hjkl move the selection; Enter activates; Esc exits.
-- **The search box is inert in menu mode**, mirroring reorder mode's key
-  handling exactly (no live filtering of items in v1).
-- A `submenu` action pushes the target menu onto a stack (drill-in); Esc pops.
+- **`:menu` opens on a root view** listing every menu (a tile panel reusing
+  `tile()` and the reorder grid). This is the one point the original sketch
+  left open: with Tab ruled out, the root list is what makes *every* menu
+  reachable without new keybindings. Enter opens the selected menu; arrows/hjkl
+  move; Enter activates an item; Esc pops a level (and exits at the root).
+- **The search box is inert in menu mode** (drawn but never focused), so the
+  menu keys own hjkl; there is no live filtering of items in v1.
+- A `submenu` action pushes the target menu onto the same stack (drill-in);
+  Esc pops. Every menu also appears in the root, so none is submenu-only.
 
 ## Reusable pieces from the favorites-reorder feature (NOTE 2026-12-30)
 
@@ -159,10 +165,11 @@ The trust boundary stays clean: the config file is the trust boundary (same as
 The six open questions from the original design discussion, settled:
 
 1. **`shell` in v1?** Yes; it is the primary use case (see "The crux").
-2. **Tab order**: alphabetical by filename. No `order` field in v1; rename
-   files if control is ever needed.
-3. **Submenu vs Tab**: every file is a cycle menu; `submenu` drills into any
-   of them. No hidden/submenu-only files in v1.
+2. **Menu order**: alphabetical by filename (the root view lists them in this
+   order). No `order` field in v1; rename files if control is ever needed.
+3. **Submenu vs Tab**: Tab was ruled out as the trigger (it already completes
+   commands); `:menu` opens a root list of every menu, and `submenu` drills
+   into any of them. No hidden/submenu-only files in v1.
 4. **`command` args**: a full `:` command-line string (`command = "columns 4"`),
    run through the existing parser. No `args` array.
 5. **`config` action**: dropped (redundant with `command`; see the action
