@@ -62,12 +62,22 @@ An item is `label` + optional `icon` + optional `widget` + an action. The
 action fires when the item is activated. `widget = "text"` is supported with
 `on_output = "widget"` (see "The crux"); it is the only widget type in v1.
 
+A cosmetic separator is its own `[[item]]` with no label or action:
+
+```toml
+[[item]]
+separator = true
+```
+
+Separators render as full-width divider rows in grid and list layouts, are
+never selectable, and are skipped by menu navigation.
+
 Action fields use **dotted keys** (`action.type = ...`), not an `[action]`
 table header: a bare `[action]` is root-level in TOML, so it would neither nest
 under the item nor survive a second `[[item]]` (duplicate-key error). Dotted
 keys nest cleanly inside each item.
 
-### The four v1 action types (built-in registry, enum dispatch)
+### The v1 action types (built-in registry, enum dispatch)
 
 | `type`    | fields                                | does                                       |
 |-----------|---------------------------------------|--------------------------------------------|
@@ -75,6 +85,7 @@ keys nest cleanly inside each item.
 | `command` | `command` (a full `:` line)           | runs an existing `:` command as if typed   |
 | `submenu` | `menu`                                | drills into another file in `subs/`        |
 | `shell`   | `command`, `on_output`, `timeout_ms`, `refresh_ms` | runs a shell command; see "The crux" |
+| `search`  | `command`, `select`, optional `prompt`, `timeout_ms` | fuzzy-finds command output; see "Search / fuzzy finder" |
 
 (`config` was considered and dropped: the only runtime-settable keys are
 `layout` and `grid_columns`, both already `:` commands, so a `config` action
@@ -170,6 +181,33 @@ observe the command*:
   stops the group and dismisses the view. `timeout_ms` is optional total
   lifetime; `refresh_ms` does not apply. Plain text works best; ANSI control
   sequences are not interpreted.
+
+### Search / fuzzy finder (`action.type = "search"`)
+
+```toml
+[[item]]
+label = "Find files"
+icon = "system-search"
+action.type = "search"
+action.command = "fd --type f --hidden --exclude .git . ~"
+action.prompt = "Search files"                    # optional
+action.select = "xdg-open \"$JARUL_SELECTION\""   # required shell line
+action.timeout_ms = 5000                          # optional candidate timeout
+```
+
+- Activating the item runs `command` once in the background and captures
+  newline-delimited stdout as candidates (capped at ~256 KB); the search view
+  opens immediately with an editable, focused search box using `prompt`.
+- Typing fuzzy-filters the candidates with the existing nucleo matcher; an
+  empty query lists candidates in command order. At most 200 results are
+  shown; arrows/click select.
+- Enter runs `select` as a detached `sh -c` command with `JARUL_SELECTION`
+  (the chosen line) and `JARUL_QUERY`, closing the launcher on a successful
+  spawn; spawn failures show in the message row. Selection text is never
+  interpolated into the shell line.
+- Esc kills any candidate command still running and returns to the same menu,
+  restoring the prior query. Candidate command failures/timeouts show their
+  headline in the message row.
 
 In all modes context is passed as **env vars** (`JARUL_SELECTION`,
 `JARUL_QUERY`), **never string-interpolated**, so selection text can't inject

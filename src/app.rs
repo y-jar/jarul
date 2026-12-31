@@ -27,7 +27,7 @@ use crate::commands::{self, Command};
 use crate::config::{Config, Layout};
 use crate::entries::Entry;
 use crate::icons::IconCache;
-use crate::matcher::{rank, Scorer};
+use crate::matcher::{rank, rank_texts, Scorer};
 use crate::nav::{self, Move};
 use crate::overlay::{Control, Ui};
 use crate::palette::{self, Palette};
@@ -214,6 +214,40 @@ enum MenuView {
     Sub(usize),
 }
 
+/// One row entry in the menu tile flow.
+enum MenuPanelItem {
+    Tile {
+        name: String,
+        icon: Option<String>,
+        value: Option<String>,
+    },
+    Separator,
+}
+
+/// Candidate limit for search actions: 256 KiB of stdout, at most 200 results.
+const SEARCH_CANDIDATE_CAP: usize = 256 * 1024;
+const SEARCH_RESULT_LIMIT: usize = 200;
+
+struct SearchSession {
+    prompt: String,
+    select: String,
+    candidates: Vec<String>,
+    filtered: Vec<usize>,
+    selected: usize,
+    loading: bool,
+    active: Option<shell::Active>,
+    last_query: String,
+    saved_query: String,
+}
+
+impl SearchSession {
+    fn refilter(&mut self, query: &str) {
+        self.last_query = query.to_owned();
+        self.filtered = rank_texts(&self.candidates, query, SEARCH_RESULT_LIMIT);
+        self.selected = 0;
+    }
+}
+
 pub struct App {
     config: Config,
     state: State,
@@ -286,6 +320,10 @@ pub struct App {
     widgets: WidgetRuntime,
     /// Widget keys whose tiles were visible in this frame's menu view.
     visible_widgets: Vec<WidgetKey>,
+    /// Active search action session (fuzzy finder view), if any.
+    search: Option<SearchSession>,
+    /// Search candidate command requested this frame, spawned at update end.
+    pending_search: Option<ShellRequest>,
 }
 
 impl App {
@@ -316,6 +354,8 @@ impl App {
             stream_version: 0,
             widgets: WidgetRuntime::new(),
             visible_widgets: Vec::new(),
+            search: None,
+            pending_search: None,
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -365,6 +405,8 @@ impl App {
             stream_version: 0,
             widgets: WidgetRuntime::new(),
             visible_widgets: Vec::new(),
+            search: None,
+            pending_search: None,
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -453,10 +495,16 @@ impl App {
     /// Rebuilds the list when the search text changed, resetting the selection.
     fn refresh_if_query_changed(&mut self) {
         if self.query != self.last_query {
-            self.selected = 0;
-            self.scroll_to_selection = true;
-            self.message = None;
-            self.refresh();
+            let query = self.query.clone();
+            self.last_query = query.clone();
+            if let Some(session) = self.search.as_mut() {
+                session.refilter(&query);
+            } else {
+                self.selected = 0;
+                self.scroll_to_selection = true;
+                self.message = None;
+                self.refresh();
+            }
         }
     }
 
@@ -607,7 +655,8 @@ impl App {
         // While help is open, swallow text too so the hidden query cannot
         // change behind it. Menu mode does the same: `hjkl` move the selection
         // and the (inert) search box must never see the letters.
-        let consume_text = self.show_help || self.menu_mode || self.vim.mode() == Mode::Normal;
+        let consume_text = self.search.is_none()
+            && (self.show_help || self.menu_mode || self.vim.mode() == Mode::Normal);
         let typed: Vec<char> = if consume_text {
             let collect = !self.show_help;
             ctx.input_mut(|i| {
@@ -630,6 +679,11 @@ impl App {
         } else {
             Vec::new()
         };
+
+        if self.search.is_some() {
+            self.handle_search_keys(ctx, escape, enter, up, down, ctl);
+            return;
+        }
 
         if self.show_help {
             if escape || enter {
@@ -703,7 +757,7 @@ impl App {
                 self.cycle_top_menu();
             }
             let columns = self.menu_layout_columns().1;
-            let count = self.menu_item_count();
+            let rows = self.menu_row_lengths(columns);
             let mut movement = None;
             if up {
                 movement = Some(Move::Up);
@@ -727,7 +781,12 @@ impl App {
                 }
             }
             if let Some(movement) = movement {
-                self.menu_selected = nav::step(self.menu_selected, count, columns, movement);
+                let count = self.menu_item_count();
+                self.menu_selected = if count == 0 {
+                    0
+                } else {
+                    nav::step_rows(&rows, self.menu_selected.min(count - 1), movement)
+                };
             }
             if enter {
                 let index = self.menu_selected;
@@ -1021,13 +1080,76 @@ impl App {
         }
     }
 
-    /// Number of selectable tiles in the current menu view.
+    /// Number of selectable tiles in the current menu view (separators are
+    /// cosmetic and excluded).
     fn menu_item_count(&self) -> usize {
         match self.menu_stack.last().copied() {
             Some(MenuView::Menus) => self.subs.len(),
-            Some(MenuView::Sub(index)) => self.subs.get(index).map_or(0, |sub| sub.items.len()),
+            Some(MenuView::Sub(index)) => self.subs.get(index).map_or(0, |sub| {
+                sub.items
+                    .iter()
+                    .filter(|item| !matches!(item.action, SubAction::Separator))
+                    .count()
+            }),
             None => 0,
         }
+    }
+
+    /// Visual row lengths of selectable slots for the current menu view.
+    /// Separators flush the current row and do not add selectable slots.
+    fn menu_row_lengths(&self, columns: usize) -> Vec<usize> {
+        let columns = columns.max(1);
+        match self.menu_stack.last().copied() {
+            Some(MenuView::Menus) => {
+                let mut rows = Vec::new();
+                let mut remaining = self.subs.len();
+                while remaining > 0 {
+                    let take = remaining.min(columns);
+                    rows.push(take);
+                    remaining -= take;
+                }
+                rows
+            }
+            Some(MenuView::Sub(index)) => {
+                let Some(sub) = self.subs.get(index) else {
+                    return Vec::new();
+                };
+                let mut rows = Vec::new();
+                let mut current = 0usize;
+                for item in &sub.items {
+                    if matches!(item.action, SubAction::Separator) {
+                        if current > 0 {
+                            rows.push(current);
+                            current = 0;
+                        }
+                    } else {
+                        current += 1;
+                        if current == columns {
+                            rows.push(current);
+                            current = 0;
+                        }
+                    }
+                }
+                if current > 0 {
+                    rows.push(current);
+                }
+                rows
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Maps a selectable slot in `MenuView::Sub(sub_index)` to the raw item
+    /// index (separators have no slot).
+    fn menu_slot_to_raw(&self, sub_index: usize, slot: usize) -> Option<usize> {
+        self.subs
+            .get(sub_index)?
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !matches!(item.action, SubAction::Separator))
+            .nth(slot)
+            .map(|(index, _)| index)
     }
 
     /// Push a menu onto the drill-in stack, reset the selection, and drop any
@@ -1048,12 +1170,15 @@ impl App {
                 }
             }
             Some(MenuView::Sub(sub_index)) => {
+                let Some(raw_index) = self.menu_slot_to_raw(sub_index, index) else {
+                    return;
+                };
                 // Clone the item so the borrow of `subs` ends before the
                 // action runs (actions take `&mut self`).
                 let item = self
                     .subs
                     .get(sub_index)
-                    .and_then(|sub| sub.items.get(index))
+                    .and_then(|sub| sub.items.get(raw_index))
                     .cloned();
                 let menu_id = self.subs.get(sub_index).map(|sub| sub.id.clone());
                 if let Some(item) = item {
@@ -1066,7 +1191,7 @@ impl App {
                             },
                         ) = (menu_id, &item.action)
                         {
-                            self.widgets.refresh_now(&(menu_id, index));
+                            self.widgets.refresh_now(&(menu_id, raw_index));
                         }
                     }
                     self.activate_item(&item, ctl);
@@ -1111,6 +1236,36 @@ impl App {
                 Some(sub_index) => self.push_menu(sub_index),
                 None => self.message = Some(format!("no submenu named \"{menu}\"")),
             },
+            SubAction::Separator => {}
+            SubAction::Search {
+                command,
+                prompt,
+                select,
+                timeout_ms,
+            } => {
+                let saved_query = std::mem::take(&mut self.query);
+                self.last_query.clear();
+                self.message = None;
+                self.focus_search = true;
+                self.search = Some(SearchSession {
+                    prompt: prompt.clone(),
+                    select: select.clone(),
+                    candidates: Vec::new(),
+                    filtered: Vec::new(),
+                    selected: 0,
+                    loading: true,
+                    active: None,
+                    last_query: String::new(),
+                    saved_query,
+                });
+                self.pending_search = Some(ShellRequest {
+                    command: command.clone(),
+                    selection: item.label.clone(),
+                    query: String::new(),
+                    timeout_ms: *timeout_ms,
+                    view: false,
+                });
+            }
             SubAction::Shell {
                 command,
                 on_output,
@@ -1171,6 +1326,11 @@ impl App {
         self.pending_stream = None;
         self.shell_view = None;
         self.pending_shell = None;
+        self.pending_search = None;
+        if let Some(session) = self.search.take() {
+            self.query = session.saved_query;
+            self.last_query = self.query.clone();
+        }
         self.visible_widgets.clear();
         self.widgets.clear();
         self.message = None;
@@ -1243,6 +1403,189 @@ impl App {
             }
             self.stream = None;
         }
+    }
+
+    /// Drains a finished search candidate command and refreshes the filter.
+    fn drain_search(&mut self) {
+        let query = self.query.clone();
+        let mut failure = None;
+        if let Some(session) = self.search.as_mut() {
+            if let Some(active) = session.active.as_ref() {
+                let outcome = {
+                    let mut guard = active.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.take()
+                };
+                if let Some(outcome) = outcome {
+                    session.active = None;
+                    session.loading = false;
+                    session.candidates = outcome
+                        .stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if !outcome.success() {
+                        failure = Some(shell::headline(&outcome));
+                    }
+                    session.last_query.clear();
+                }
+            }
+            if !session.loading && session.last_query != query {
+                session.refilter(&query);
+            }
+        }
+        if let Some(message) = failure {
+            if self.search.is_some() {
+                self.message = Some(message);
+            }
+        }
+    }
+
+    /// Draws the fuzzy-finder results panel and returns a clicked candidate
+    /// index.
+    fn show_search_panel(&self, ui: &mut egui::Ui) -> Option<usize> {
+        let session = self.search.as_ref()?;
+        if let Some(message) = &self.message {
+            ui.label(RichText::new(message).color(self.theme.accent));
+            ui.add_space(6.0);
+        }
+        if session.loading {
+            ui.label(RichText::new("Searching…").color(self.theme.muted));
+            ui.add_space(6.0);
+        }
+        let selected = session
+            .selected
+            .min(session.filtered.len().saturating_sub(1));
+        let mut clicked = None;
+        for (position, &candidate_index) in session.filtered.iter().enumerate() {
+            let line = &session.candidates[candidate_index];
+            let content = Tile {
+                name: line,
+                detail: None,
+                value: None,
+                icon: None,
+                selected: position == selected,
+                favorite: false,
+                accent: self.theme.accent,
+            };
+            let size = Vec2::new(ui.available_width(), ROW_HEIGHT * 0.75);
+            let response = tile(
+                ui,
+                TileKind::Text,
+                size,
+                &self.theme,
+                &content,
+                egui::Sense::click(),
+            );
+            if response.clicked() {
+                clicked = Some(candidate_index);
+            }
+            if position == selected {
+                response.scroll_to_me(None);
+            }
+        }
+        if !session.loading && session.filtered.is_empty() && self.message.is_none() {
+            ui.label(RichText::new("No matches").color(self.theme.muted));
+        }
+        ui.add_space(10.0);
+        let footer = if session.loading {
+            "Search:  loading candidates  ·  Esc to go back"
+        } else {
+            "Search:  type to filter  ·  Enter to run  ·  Esc to go back"
+        };
+        ui.label(RichText::new(footer).color(self.theme.muted));
+        clicked
+    }
+
+    /// Key handling while the fuzzy-finder view is open. Text events stay with
+    /// the search box; Esc and Up/Down/Enter are handled here.
+    fn handle_search_keys(
+        &mut self,
+        ctx: &Context,
+        escape: bool,
+        enter: bool,
+        up: bool,
+        down: bool,
+        ctl: &mut Control,
+    ) {
+        if self.search.is_none() {
+            return;
+        }
+        if escape {
+            if let Some(session) = self.search.take() {
+                self.query = session.saved_query;
+                self.last_query = self.query.clone();
+            }
+            self.message = None;
+            ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID)));
+            return;
+        }
+        let mut chosen = None;
+        if let Some(session) = self.search.as_mut() {
+            let count = session.filtered.len();
+            let clamped = session.selected.min(count.saturating_sub(1));
+            let next = if up {
+                nav::step(clamped, count, 1, Move::Up)
+            } else if down {
+                nav::step(clamped, count, 1, Move::Down)
+            } else {
+                clamped
+            };
+            session.selected = next;
+            if enter && !session.loading {
+                if let Some(&candidate_index) = session.filtered.get(next) {
+                    chosen = Some((
+                        session.select.clone(),
+                        session.candidates[candidate_index].clone(),
+                    ));
+                }
+            }
+        }
+        if let Some((select, line)) = chosen {
+            self.run_search_selection(&select, &line, ctl);
+        }
+    }
+
+    fn run_search_selection(&mut self, select: &str, line: &str, ctl: &mut Control) {
+        match crate::launch::spawn_shell(select, line, &self.query) {
+            Ok(()) => ctl.close_with(0),
+            Err(reason) => {
+                self.message = Some(format!("could not run the selection command: {reason}"));
+            }
+        }
+    }
+
+    fn choose_search_candidate(&mut self, candidate_index: usize, ctl: &mut Control) {
+        let chosen = self.search.as_ref().and_then(|session| {
+            session
+                .candidates
+                .get(candidate_index)
+                .map(|line| (session.select.clone(), line.clone()))
+        });
+        if let Some((select, line)) = chosen {
+            self.run_search_selection(&select, &line, ctl);
+        }
+    }
+
+    fn start_pending_search(&mut self, ctx: &Context) {
+        let Some(request) = self.pending_search.take() else {
+            return;
+        };
+        match shell::spawn_capped(&request, ctx, SEARCH_CANDIDATE_CAP) {
+            Ok(active) => {
+                if let Some(session) = self.search.as_mut() {
+                    session.active = Some(active);
+                }
+            }
+            Err(reason) => {
+                if let Some(session) = self.search.as_mut() {
+                    session.loading = false;
+                }
+                self.message = Some(format!("could not run the search command: {reason}"));
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// Builds this frame's visible widget specs and syncs the runtime.
@@ -1363,114 +1706,180 @@ impl App {
             Some(MenuView::Sub(index)) => self.subs.get(index).map(|sub| sub.id.clone()),
             _ => None,
         };
-        // `(name, icon, widget value)` triples for the current view. Cloned so
-        // the borrow of `subs`/`widgets` ends before the draw loop borrows the
-        // icon cache.
-        let items: Vec<(String, Option<String>, Option<String>)> =
-            match self.menu_stack.last().copied() {
-                Some(MenuView::Menus) => self
-                    .subs
-                    .iter()
-                    .map(|sub| (sub.title.clone(), Some("folder".to_owned()), None))
-                    .collect(),
-                Some(MenuView::Sub(index)) => self
-                    .subs
-                    .get(index)
-                    .map(|sub| {
-                        let menu_id = sub.id.clone();
-                        sub.items
-                            .iter()
-                            .enumerate()
-                            .map(|(item_index, item)| {
-                                let widget_value = if item.widget.as_deref() == Some("text")
-                                    && matches!(
-                                        item.action,
-                                        SubAction::Shell {
-                                            on_output: OutputMode::Widget,
-                                            ..
-                                        }
-                                    ) {
-                                    Some(
-                                        self.widgets
-                                            .display(&(menu_id.clone(), item_index))
-                                            .to_owned(),
-                                    )
-                                } else {
-                                    None
-                                };
-                                (item.label.clone(), item.icon.clone(), widget_value)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-        let selected = self.menu_selected.min(items.len().saturating_sub(1));
+        let items: Vec<MenuPanelItem> = match self.menu_stack.last().copied() {
+            Some(MenuView::Menus) => self
+                .subs
+                .iter()
+                .map(|sub| MenuPanelItem::Tile {
+                    name: sub.title.clone(),
+                    icon: Some("folder".to_owned()),
+                    value: None,
+                })
+                .collect(),
+            Some(MenuView::Sub(index)) => self
+                .subs
+                .get(index)
+                .map(|sub| {
+                    let menu_id = sub.id.clone();
+                    sub.items
+                        .iter()
+                        .enumerate()
+                        .map(|(item_index, item)| {
+                            if matches!(item.action, SubAction::Separator) {
+                                return MenuPanelItem::Separator;
+                            }
+                            let widget_value = if item.widget.as_deref() == Some("text")
+                                && matches!(
+                                    item.action,
+                                    SubAction::Shell {
+                                        on_output: OutputMode::Widget,
+                                        ..
+                                    }
+                                ) {
+                                Some(
+                                    self.widgets
+                                        .display(&(menu_id.clone(), item_index))
+                                        .to_owned(),
+                                )
+                            } else {
+                                None
+                            };
+                            MenuPanelItem::Tile {
+                                name: item.label.clone(),
+                                icon: item.icon.clone(),
+                                value: widget_value,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut slots: Vec<Option<usize>> = Vec::with_capacity(items.len());
+        let mut next_slot = 0usize;
+        for item in &items {
+            match item {
+                MenuPanelItem::Tile { .. } => {
+                    slots.push(Some(next_slot));
+                    next_slot += 1;
+                }
+                MenuPanelItem::Separator => slots.push(None),
+            }
+        }
+        let selected = self.menu_selected.min(next_slot.saturating_sub(1));
 
         let mut visible_widgets = Vec::new();
-        let App { icons, theme, .. } = self;
-        let kind = match layout {
-            Layout::Grid => TileKind::Grid,
-            Layout::List => TileKind::Row,
-        };
-        let tile_height = match layout {
-            Layout::Grid => GRID_TILE_HEIGHT,
-            Layout::List => ROW_HEIGHT,
-        };
-        let tile_width = grid_tile_width(ui.available_width(), columns);
-        let tile_size = Vec2::new(tile_width, tile_height);
-
         let mut clicked = None;
-        ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
-        for (row_number, row) in items.chunks(columns).enumerate() {
-            ui.horizontal(|ui| {
-                for (column, (name, icon_name, widget_value)) in row.iter().enumerate() {
-                    let index = row_number * columns + column;
-                    let visible =
-                        ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
-                    if visible {
-                        if let (Some(menu_id), Some(_)) = (&current_menu_id, widget_value) {
-                            visible_widgets.push((menu_id.clone(), index));
+        {
+            let App { icons, theme, .. } = self;
+            let kind = match layout {
+                Layout::Grid => TileKind::Grid,
+                Layout::List => TileKind::Row,
+            };
+            let tile_height = match layout {
+                Layout::Grid => GRID_TILE_HEIGHT,
+                Layout::List => ROW_HEIGHT,
+            };
+            let tile_width = grid_tile_width(ui.available_width(), columns);
+            let tile_size = Vec2::new(tile_width, tile_height);
+            ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
+
+            let mut draw_row = |ui: &mut egui::Ui, row: &[usize]| {
+                ui.horizontal(|ui| {
+                    for &raw_index in row {
+                        let Some(slot) = slots[raw_index] else {
+                            continue;
+                        };
+                        let MenuPanelItem::Tile {
+                            name,
+                            icon: icon_name,
+                            value: widget_value,
+                        } = &items[raw_index]
+                        else {
+                            continue;
+                        };
+                        let visible = ui
+                            .is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
+                        if visible {
+                            if let (Some(menu_id), Some(_)) = (&current_menu_id, widget_value) {
+                                visible_widgets.push((menu_id.clone(), raw_index));
+                            }
+                        }
+                        let (icon, accent) = if visible {
+                            let icon = icons
+                                .texture(ctx, icon_name.as_deref())
+                                .map(|texture| texture.id());
+                            let accent = icons.accent(icon_name.as_deref()).unwrap_or(theme.accent);
+                            (icon, accent)
+                        } else {
+                            (None, theme.accent)
+                        };
+                        let content = Tile {
+                            name,
+                            detail: None,
+                            value: widget_value.as_deref(),
+                            icon,
+                            selected: slot == selected,
+                            favorite: false,
+                            accent,
+                        };
+                        let response =
+                            tile(ui, kind, tile_size, theme, &content, egui::Sense::click());
+                        if response.clicked() {
+                            clicked = Some(slot);
+                        }
+                        if slot == selected {
+                            response.scroll_to_me(None);
                         }
                     }
-                    let (icon, accent) = if visible {
-                        let icon = icons
-                            .texture(ctx, icon_name.as_deref())
-                            .map(|texture| texture.id());
-                        let accent = icons.accent(icon_name.as_deref()).unwrap_or(theme.accent);
-                        (icon, accent)
-                    } else {
-                        (None, theme.accent)
-                    };
-                    let content = Tile {
-                        name,
-                        detail: None,
-                        value: widget_value.as_deref(),
-                        icon,
-                        selected: index == selected,
-                        favorite: false,
-                        accent,
-                    };
-                    let response = tile(ui, kind, tile_size, theme, &content, egui::Sense::click());
-                    if response.clicked() {
-                        clicked = Some(index);
+                });
+            };
+
+            let mut row_indices: Vec<usize> = Vec::new();
+            for (raw_index, item) in items.iter().enumerate() {
+                match item {
+                    MenuPanelItem::Separator => {
+                        if !row_indices.is_empty() {
+                            draw_row(ui, &row_indices);
+                            row_indices.clear();
+                        }
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width().max(0.0), 9.0),
+                            egui::Sense::hover(),
+                        );
+                        let y = rect.center().y;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(rect.left() + 4.0, y),
+                                Pos2::new(rect.right() - 4.0, y),
+                            ],
+                            egui::Stroke::new(1.0_f32, theme.muted),
+                        );
                     }
-                    if index == selected {
-                        response.scroll_to_me(None);
+                    MenuPanelItem::Tile { .. } => {
+                        row_indices.push(raw_index);
+                        if row_indices.len() >= columns {
+                            draw_row(ui, &row_indices);
+                            row_indices.clear();
+                        }
                     }
                 }
-            });
+            }
+            if !row_indices.is_empty() {
+                draw_row(ui, &row_indices);
+            }
         }
         self.visible_widgets = visible_widgets;
 
         ui.add_space(10.0);
         ui.label(
-            RichText::new("Subs:  arrows or h/j/k/l to move  ·  Enter to open  ·  Esc to go back")
-                .color(theme.muted),
+            RichText::new(
+                "Subs:  arrows or h/j/k/l to move  ·  Tab next menu  ·  Enter to open  ·  Esc to go back",
+            )
+            .color(self.theme.muted),
         );
         clicked
     }
-
     /// Draws the favorites grid in reorder mode and returns the index clicked
     /// (if any). The caller applies it to `reorder_index` after drawing, so the
     /// mutable borrow ends before the field is written.
@@ -1797,18 +2206,26 @@ impl Ui for App {
         // Show a shell result that landed since the last frame, before drawing.
         self.drain_shell_outcome();
         self.drain_stream();
+        self.drain_search();
         self.widgets.drain();
         self.visible_widgets.clear();
 
         let theme = self.theme;
         let search_id = Id::new(SEARCH_ID);
-        // The search box is inert in menu mode: drawn but never focused, so
-        // `hjkl` reach the menu instead of the query.
-        let typing = self.vim.mode() == Mode::Insert && !self.show_help && !self.menu_mode;
+        let search_active = self.search.is_some();
+        let placeholder = self
+            .search
+            .as_ref()
+            .map(|session| session.prompt.clone())
+            .unwrap_or_else(|| "Search applications  (: for commands, ? for help)".to_owned());
+        // The search box is inert in menu mode except in a search-action view.
+        let typing = search_active
+            || (self.vim.mode() == Mode::Insert && !self.show_help && !self.menu_mode);
         let mut click = None;
         let mut picked_command = None;
         let mut reorder_clicked = None;
         let mut menu_clicked = None;
+        let mut search_clicked = None;
 
         Panel.show(ctx, &theme, |ui| {
             ui.horizontal(|ui| {
@@ -1816,12 +2233,7 @@ impl Ui for App {
                 let search = ui
                     .scope(|ui| {
                         ui.set_max_width(width);
-                        search_box(
-                            ui,
-                            search_id,
-                            &mut self.query,
-                            "Search applications  (: for commands, ? for help)",
-                        )
+                        search_box(ui, search_id, &mut self.query, &placeholder)
                     })
                     .inner;
                 if search.clicked() {
@@ -1849,6 +2261,8 @@ impl Ui for App {
                 .show(ui, |ui| {
                     if self.show_help {
                         help::show(ui, &theme, self.vim.enabled());
+                    } else if self.search.is_some() {
+                        search_clicked = self.show_search_panel(ui);
                     } else if self.menu_mode {
                         menu_clicked = self.show_menu_panel(ui, ctx);
                     } else if self.reorder_mode {
@@ -1875,6 +2289,10 @@ impl Ui for App {
 
         if let Some(index) = menu_clicked {
             self.menu_open_or_activate(index, ctl);
+        }
+
+        if let Some(index) = search_clicked {
+            self.choose_search_candidate(index, ctl);
         }
 
         if let Some(spec) = picked_command {
@@ -1910,6 +2328,9 @@ impl Ui for App {
         }
         if let Some(request) = self.pending_stream.take() {
             self.start_stream(request, ctx);
+        }
+        if self.pending_search.is_some() {
+            self.start_pending_search(ctx);
         }
     }
 }
@@ -2598,6 +3019,96 @@ mod tests {
         let request = app.pending_stream.take().expect("a pending stream request");
         assert_eq!(request.command, "while true; do date; sleep 1; done");
         assert!(app.shell_view.is_none());
+    }
+
+    #[test]
+    fn separator_items_are_not_selectable_and_split_rows() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![
+                ("one", SubAction::Launch { id: "one".into() }),
+                ("", SubAction::Separator),
+                ("two", SubAction::Launch { id: "two".into() }),
+                ("three", SubAction::Launch { id: "three".into() }),
+            ],
+        )]);
+        app.config.grid_columns = 2;
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        assert_eq!(app.menu_item_count(), 3);
+        let rows = app.menu_row_lengths(2);
+        assert_eq!(rows, vec![1, 2]);
+        assert_eq!(app.menu_slot_to_raw(0, 0), Some(0));
+        assert_eq!(app.menu_slot_to_raw(0, 1), Some(2));
+        assert_eq!(app.menu_slot_to_raw(0, 2), Some(3));
+        assert_eq!(nav::step_rows(&rows, 0, Move::Down), 1);
+        assert_eq!(nav::step_rows(&rows, 1, Move::Right), 2);
+    }
+
+    #[test]
+    fn search_action_opens_session_and_escape_restores_query() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "find",
+                SubAction::Search {
+                    command: "printf 'a\\nb\\n'".to_owned(),
+                    prompt: "Find files".to_owned(),
+                    select: "true".to_owned(),
+                    timeout_ms: Some(5000),
+                },
+            )],
+        )]);
+        app.query = "old".to_owned();
+        app.last_query = "old".to_owned();
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+        app.menu_open_or_activate(0, &mut ctl);
+
+        let session = app.search.as_ref().expect("search session");
+        assert_eq!(session.prompt, "Find files");
+        assert!(session.loading);
+        assert_eq!(session.saved_query, "old");
+        assert_eq!(app.query, "");
+        assert!(app.pending_search.is_some());
+
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Escape);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(app.search.is_none());
+        assert_eq!(app.query, "old");
+        assert!(app.menu_mode);
+    }
+
+    #[test]
+    fn search_mode_filters_and_enter_runs_selection() {
+        let mut app = menu_test_app(Vec::new());
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        app.search = Some(SearchSession {
+            prompt: "Find".to_owned(),
+            select: "true".to_owned(),
+            candidates: vec!["notes/firefox-notes.txt".to_owned(), "other.txt".to_owned()],
+            filtered: Vec::new(),
+            selected: 0,
+            loading: false,
+            active: None,
+            last_query: String::new(),
+            saved_query: String::new(),
+        });
+        app.query = "firefox".to_owned();
+        app.last_query = "old".to_owned();
+        app.refresh_if_query_changed();
+        assert_eq!(app.search.as_ref().unwrap().filtered, vec![0]);
+
+        let mut ctl = Control::default();
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Enter);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(ctl.should_close, "Enter runs action.select and closes");
     }
 
     #[test]

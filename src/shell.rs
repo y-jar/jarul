@@ -112,6 +112,13 @@ impl Drop for Active {
 /// Errors only from the initial `spawn` (a bad command line surfaces later as
 /// a non-zero exit, like any `sh -c` failure).
 pub fn spawn_active(request: &ShellRequest, ctx: &Context) -> Result<Active, String> {
+    spawn_capped(request, ctx, CAP)
+}
+
+/// Like [`spawn_active`], but keeps up to `cap` bytes of stdout. Used by the
+/// search action for larger candidate lists (e.g. file paths); stderr stays
+/// capped at [`CAP`].
+pub fn spawn_capped(request: &ShellRequest, ctx: &Context, cap: usize) -> Result<Active, String> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&request.command)
@@ -127,7 +134,7 @@ pub fn spawn_active(request: &ShellRequest, ctx: &Context) -> Result<Active, Str
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || read_capped(stdout, CAP));
+    let out_reader = std::thread::spawn(move || read_capped(stdout, cap));
     let err_reader = std::thread::spawn(move || read_capped(stderr, CAP));
 
     let outcome = Arc::new(Mutex::new(None));
@@ -698,6 +705,19 @@ mod tests {
         assert!(outcome.success());
         assert_eq!(outcome.stdout, "hello\n");
         assert_eq!(outcome.exit_code, Some(0));
+    }
+
+    #[test]
+    fn capped_capture_limits_stdout_to_the_requested_cap() {
+        let ctx = Context::default();
+        let active = spawn_capped(
+            &request("printf abcdefghijklmnopqrstuvwxyz", Some(5000)),
+            &ctx,
+            10,
+        )
+        .unwrap();
+        let outcome = wait_outcome(&active, Duration::from_secs(10));
+        assert_eq!(outcome.stdout, "abcdefghij");
     }
 
     #[test]

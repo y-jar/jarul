@@ -82,6 +82,17 @@ pub enum SubAction {
     Command { line: String },
     /// Drill into another menu by id.
     Submenu { menu: String },
+    /// Cosmetic full-width divider; never selectable.
+    Separator,
+    /// Fuzzy-finder over newline-delimited output of `command`; selecting a
+    /// line runs `select` as a detached shell command with JARUL_SELECTION and
+    /// JARUL_QUERY.
+    Search {
+        command: String,
+        prompt: String,
+        select: String,
+        timeout_ms: Option<u64>,
+    },
     /// Run a shell command via `sh -c`. See the module docs for `on_output`.
     Shell {
         command: String,
@@ -224,6 +235,19 @@ impl Sub {
 
 /// Parse one `[[item]]` table; `Err` carries a human-readable reason.
 fn parse_item(item: &toml::Table) -> Result<SubItem, String> {
+    if let Some(value) = item.get("separator") {
+        let separator = value
+            .as_bool()
+            .ok_or_else(|| "`separator` must be a boolean".to_owned())?;
+        if separator {
+            return Ok(SubItem {
+                label: String::new(),
+                icon: None,
+                widget: None,
+                action: SubAction::Separator,
+            });
+        }
+    }
     let label = required_str(item, "label")?;
     let icon = optional_str(item, "icon")?;
     let widget = optional_str(item, "widget")?;
@@ -250,15 +274,20 @@ fn parse_item(item: &toml::Table) -> Result<SubItem, String> {
             }
         }
     }
-    if let SubAction::Shell {
-        on_output,
-        refresh_ms: Some(_),
-        ..
-    } = &action
+    let has_refresh = item
+        .get("action")
+        .and_then(|value| value.as_table())
+        .is_some_and(|action| action.contains_key("refresh_ms"));
+    if has_refresh
+        && !matches!(
+            &action,
+            SubAction::Shell {
+                on_output: OutputMode::Widget,
+                ..
+            }
+        )
     {
-        if !matches!(on_output, OutputMode::Widget) {
-            return Err("`refresh_ms` is only valid with on_output = \"widget\"".to_owned());
-        }
+        return Err("`refresh_ms` is only valid with on_output = \"widget\"".to_owned());
     }
     Ok(SubItem {
         label,
@@ -281,6 +310,25 @@ fn parse_action(action: &toml::Table) -> Result<SubAction, String> {
         "submenu" => Ok(SubAction::Submenu {
             menu: required_str(action, "menu")?,
         }),
+        "search" => {
+            let command = required_str(action, "command")?;
+            let prompt =
+                optional_str(action, "prompt")?.unwrap_or_else(|| "Search files".to_owned());
+            let select = required_str(action, "select")?;
+            let timeout_ms = match action.get("timeout_ms") {
+                None => None,
+                Some(value) => match value.as_integer() {
+                    Some(n) if n >= 0 => Some(n as u64),
+                    _ => return Err("`timeout_ms` must be a non-negative integer".into()),
+                },
+            };
+            Ok(SubAction::Search {
+                command,
+                prompt,
+                select,
+                timeout_ms,
+            })
+        }
         "shell" => {
             let command = required_str(action, "command")?;
             let on_output = match action.get("on_output") {
@@ -677,6 +725,68 @@ action.timeout_ms = 10000
         let (sub, notes) = Sub::parse(misplaced_refresh, "x");
         assert!(sub.is_none());
         assert!(notes[0].contains("refresh_ms"), "{notes:?}");
+    }
+
+    #[test]
+    fn separator_item_parses_without_label_or_action() {
+        let text = "[menu]\ntitle = \"X\"\n[[item]]\nseparator = true\n";
+        let (sub, notes) = Sub::parse(text, "x");
+        assert!(notes.is_empty(), "{notes:?}");
+        let sub = sub.expect("valid menu");
+        assert_eq!(sub.items.len(), 1);
+        assert!(matches!(sub.items[0].action, SubAction::Separator));
+
+        let (sub, notes) = Sub::parse(
+            "[menu]\ntitle = \"X\"\n[[item]]\nseparator = \"yes\"\n",
+            "x",
+        );
+        assert!(sub.is_none());
+        assert!(notes[0].contains("separator"), "{notes:?}");
+    }
+
+    #[test]
+    fn search_action_parses_and_requires_command_and_select() {
+        let text = r#"
+[menu]
+title = "Find"
+
+[[item]]
+label = "Files"
+icon = "system-search"
+action.type = "search"
+action.command = "fd --type f . ~"
+action.select = "xdg-open \"$JARUL_SELECTION\""
+action.timeout_ms = 5000
+"#;
+        let (sub, notes) = Sub::parse(text, "find");
+        assert!(notes.is_empty(), "{notes:?}");
+        let sub = sub.expect("valid menu");
+        match &sub.items[0].action {
+            SubAction::Search {
+                command,
+                prompt,
+                select,
+                timeout_ms,
+            } => {
+                assert_eq!(command, "fd --type f . ~");
+                assert_eq!(prompt, "Search files");
+                assert!(select.contains("JARUL_SELECTION"));
+                assert_eq!(*timeout_ms, Some(5000));
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let missing_select = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\naction.type = \"search\"\naction.command = \"fd .\"\n";
+        let (sub, notes) = Sub::parse(missing_select, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("select"), "{notes:?}");
+
+        let custom_prompt = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"a\"\naction.type = \"search\"\naction.command = \"fd .\"\naction.prompt = \"Find stuff\"\naction.select = \"true\"\n";
+        let (sub, _) = Sub::parse(custom_prompt, "x");
+        match &sub.unwrap().items[0].action {
+            SubAction::Search { prompt, .. } => assert_eq!(prompt, "Find stuff"),
+            other => panic!("unexpected action {other:?}"),
+        }
     }
 
     #[test]

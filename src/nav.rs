@@ -50,6 +50,59 @@ pub fn step(selected: usize, len: usize, columns: usize, movement: Move) -> usiz
     }
 }
 
+/// Navigation over a variable-width row layout (grid rows broken by
+/// separators). `row_lengths` lists selectable slots per row in order; slots
+/// are numbered sequentially across rows. Left/Right clamp within the current
+/// row; Up/Down move to the adjacent selectable row and keep the column when
+/// possible, clamping to the target row's last cell.
+pub fn step_rows(row_lengths: &[usize], selected: usize, movement: Move) -> usize {
+    let total: usize = row_lengths.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let selected = selected.min(total - 1);
+    let mut row = 0usize;
+    let mut row_start = 0usize;
+    for (index, &length) in row_lengths.iter().enumerate() {
+        if selected < row_start + length {
+            row = index;
+            break;
+        }
+        row_start += length;
+    }
+    let column = selected - row_start;
+    let slot_in = |row_index: usize, column: usize| -> usize {
+        row_lengths[..row_index].iter().sum::<usize>() + column
+    };
+    match movement {
+        Move::First => 0,
+        Move::Last => total - 1,
+        Move::Left => slot_in(row, column.saturating_sub(1)),
+        Move::Right => {
+            let width = row_lengths[row];
+            slot_in(row, (column + 1).min(width.saturating_sub(1)))
+        }
+        Move::Up => {
+            if row == 0 {
+                slot_in(row, column)
+            } else {
+                let target = row - 1;
+                let column = column.min(row_lengths[target].saturating_sub(1));
+                slot_in(target, column)
+            }
+        }
+        Move::Down => {
+            if row + 1 >= row_lengths.len() {
+                slot_in(row, column)
+            } else {
+                let target = row + 1;
+                let column = column.min(row_lengths[target].saturating_sub(1));
+                slot_in(target, column)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +150,22 @@ mod tests {
     fn first_and_last_jump() {
         assert_eq!(step(7, 20, 5, Move::First), 0);
         assert_eq!(step(7, 20, 5, Move::Last), 19);
+    }
+
+    #[test]
+    fn rows_navigation_clamps_columns_and_skips_gaps() {
+        // Two tiles, separator, three tiles, separator, one tile.
+        let rows = [2, 3, 1];
+        assert_eq!(step_rows(&rows, 0, Move::Right), 1);
+        assert_eq!(step_rows(&rows, 1, Move::Right), 1);
+        assert_eq!(step_rows(&rows, 1, Move::Down), 3);
+        assert_eq!(step_rows(&rows, 3, Move::Up), 1);
+        assert_eq!(step_rows(&rows, 4, Move::Down), 5);
+        assert_eq!(step_rows(&rows, 5, Move::Up), 2);
+        assert_eq!(step_rows(&rows, 0, Move::Up), 0);
+        assert_eq!(step_rows(&rows, 5, Move::Down), 5);
+        assert_eq!(step_rows(&rows, 4, Move::First), 0);
+        assert_eq!(step_rows(&rows, 1, Move::Last), 5);
+        assert_eq!(step_rows(&[], 3, Move::Down), 0);
     }
 }

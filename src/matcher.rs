@@ -65,6 +65,35 @@ impl Scorer {
     }
 }
 
+/// Fuzzy-ranks plain candidate lines (e.g. search-action output), best first,
+/// at most `limit`. An empty query keeps original order and takes the first
+/// `limit` lines. The nucleo pattern is compiled once for the whole list.
+pub fn rank_texts(texts: &[String], query: &str, limit: usize) -> Vec<usize> {
+    if limit == 0 || texts.is_empty() {
+        return Vec::new();
+    }
+    if query.trim().is_empty() {
+        return (0..texts.len().min(limit)).collect();
+    }
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut matcher = NucleoMatcher::new(Config::DEFAULT);
+    let mut buf = Vec::new();
+    let mut ranked: Vec<(usize, f64)> = texts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, text)| {
+            if text.is_empty() {
+                return None;
+            }
+            let score = pattern.score(Utf32Str::new(text, &mut buf), &mut matcher)?;
+            Some((index, score as f64 / u32::MAX as f64))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(index, _)| index).collect()
+}
+
 /// Indices into `entries` of the best matches, best first, at most `limit`.
 pub fn rank(
     scorer: &mut Scorer,
@@ -130,6 +159,26 @@ mod tests {
         assert_eq!(usage_boost(20), 0.1);
         assert_eq!(usage_boost(200), 0.1);
         assert_eq!(usage_boost(3), 0.015);
+    }
+
+    #[test]
+    fn rank_texts_filters_and_prefers_better_matches() {
+        let texts = vec![
+            "totally unrelated".to_owned(),
+            "notes/firefox-notes.txt".to_owned(),
+            "firefox.desktop".to_owned(),
+        ];
+        let ranked = rank_texts(&texts, "firefox", 10);
+        assert_eq!(ranked, vec![2, 1]);
+        assert_eq!(rank_texts(&texts, "zzz", 10), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rank_texts_empty_query_keeps_order_and_limit() {
+        let texts = vec!["b".to_owned(), "a".to_owned(), "c".to_owned()];
+        assert_eq!(rank_texts(&texts, "", 2), vec![0, 1]);
+        assert_eq!(rank_texts(&texts, "  ", 10), vec![0, 1, 2]);
+        assert_eq!(rank_texts(&texts, "", 0), Vec::<usize>::new());
     }
 
     #[test]
