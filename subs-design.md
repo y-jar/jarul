@@ -86,6 +86,7 @@ keys nest cleanly inside each item.
 | `submenu` | `menu`                                | drills into another file in `subs/`        |
 | `shell`   | `command`, `on_output`, `timeout_ms`, `refresh_ms` | runs a shell command; see "The crux" |
 | `search`  | `command`, `select`, optional `prompt`, `timeout_ms` | fuzzy-finds command output; see "Search / fuzzy finder" |
+| `prompt`  | `command`, optional `prompt`           | asks for one line, then runs `command` detached; see "Prompt" |
 
 (`config` was considered and dropped: the only runtime-settable keys are
 `layout` and `grid_columns`, both already `:` commands, so a `config` action
@@ -208,6 +209,26 @@ action.timeout_ms = 5000                          # optional candidate timeout
 - Esc kills any candidate command still running and returns to the same menu,
   restoring the prior query. Candidate command failures/timeouts show their
   headline in the message row.
+
+### Prompt (`action.type = "prompt"`)
+
+```toml
+[[item]]
+label = "Notify"
+icon = "dialog-information"
+action.type = "prompt"
+action.prompt = "Notification text"              # optional, default "Enter text"
+action.command = "notify-send 'jarul' \"$JARUL_SELECTION\""
+```
+
+- Activating the item opens a focused input view using `prompt` as the search
+  box placeholder, saving and clearing the previous launcher query.
+- Enter with non-empty text runs `command` detached via `sh -c` with
+  `JARUL_SELECTION` set to the entered text and `JARUL_QUERY` set to the
+  pre-prompt query, then closes on a successful spawn; spawn failures show in
+  the message row. Empty input is ignored.
+- Esc cancels and returns to the previous menu view, restoring the saved query.
+  Menu keys stay inert while prompting.
 
 In all modes context is passed as **env vars** (`JARUL_SELECTION`,
 `JARUL_QUERY`), **never string-interpolated**, so selection text can't inject

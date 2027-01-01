@@ -248,6 +248,12 @@ impl SearchSession {
     }
 }
 
+struct PromptSession {
+    prompt: String,
+    command: String,
+    saved_query: String,
+}
+
 pub struct App {
     config: Config,
     state: State,
@@ -265,6 +271,9 @@ pub struct App {
     visible: Vec<usize>,
     /// Position within `visible`.
     selected: usize,
+    /// Whether to paint the selected tint. Starts hidden until the user
+    /// navigates, types, Tabs, or clicks; Enter still launches `selected`.
+    selection_visible: bool,
     scroll_to_selection: bool,
 
     show_help: bool,
@@ -324,6 +333,8 @@ pub struct App {
     search: Option<SearchSession>,
     /// Search candidate command requested this frame, spawned at update end.
     pending_search: Option<ShellRequest>,
+    /// Active prompt action session, if any.
+    prompt: Option<PromptSession>,
 }
 
 impl App {
@@ -356,6 +367,7 @@ impl App {
             visible_widgets: Vec::new(),
             search: None,
             pending_search: None,
+            prompt: None,
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -367,6 +379,7 @@ impl App {
             last_query: String::new(),
             visible: Vec::new(),
             selected: 0,
+            selection_visible: false,
             scroll_to_selection: false,
             show_help: false,
             message: None,
@@ -407,6 +420,7 @@ impl App {
             visible_widgets: Vec::new(),
             search: None,
             pending_search: None,
+            prompt: None,
             scorer: Scorer::new(config.weights.clone()),
             vim: Vim::new(config.vim_bindings),
             config,
@@ -418,6 +432,7 @@ impl App {
             last_query: String::new(),
             visible: Vec::new(),
             selected: 0,
+            selection_visible: false,
             scroll_to_selection: false,
             show_help: false,
             message: None,
@@ -433,6 +448,7 @@ impl App {
     pub(crate) fn set_query_for_test(&mut self, query: &str) {
         self.query = query.to_owned();
         self.selected = 0;
+        self.selection_visible = true;
         self.scroll_to_selection = true;
         self.message = None;
         self.refresh();
@@ -441,6 +457,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn set_selected_for_test(&mut self, selected: usize) {
         self.selected = selected.min(self.visible.len().saturating_sub(1));
+        self.selection_visible = true;
         self.scroll_to_selection = true;
     }
 
@@ -501,6 +518,7 @@ impl App {
                 session.refilter(&query);
             } else {
                 self.selected = 0;
+                self.selection_visible = true;
                 self.scroll_to_selection = true;
                 self.message = None;
                 self.refresh();
@@ -513,6 +531,7 @@ impl App {
     }
 
     fn move_selection(&mut self, movement: Move) {
+        self.selection_visible = true;
         let new = nav::step(self.selected, self.visible.len(), self.columns(), movement);
         if new != self.selected {
             self.selected = new;
@@ -656,6 +675,7 @@ impl App {
         // change behind it. Menu mode does the same: `hjkl` move the selection
         // and the (inert) search box must never see the letters.
         let consume_text = self.search.is_none()
+            && self.prompt.is_none()
             && (self.show_help || self.menu_mode || self.vim.mode() == Mode::Normal);
         let typed: Vec<char> = if consume_text {
             let collect = !self.show_help;
@@ -682,6 +702,10 @@ impl App {
 
         if self.search.is_some() {
             self.handle_search_keys(ctx, escape, enter, up, down, ctl);
+            return;
+        }
+        if self.prompt.is_some() {
+            self.handle_prompt_keys(ctx, escape, enter, ctl);
             return;
         }
 
@@ -754,6 +778,7 @@ impl App {
                 return;
             }
             if tab {
+                self.selection_visible = true;
                 self.cycle_top_menu();
             }
             let columns = self.menu_layout_columns().1;
@@ -825,9 +850,12 @@ impl App {
             return;
         }
 
-        if tab && !self.subs.is_empty() {
-            self.enter_menu_root();
-            return;
+        if tab {
+            self.selection_visible = true;
+            if !self.subs.is_empty() {
+                self.enter_menu_root();
+                return;
+            }
         }
 
         for (pressed, movement) in [
@@ -944,6 +972,7 @@ impl App {
             theme,
             state,
             selected,
+            selection_visible,
             scroll_to_selection,
             ..
         } = self;
@@ -985,7 +1014,7 @@ impl App {
                         detail: entry.generic.as_deref(),
                         value: None,
                         icon,
-                        selected: position == *selected,
+                        selected: position == *selected && *selection_visible,
                         favorite: state.is_favorite(&entry.id),
                         accent,
                     };
@@ -1266,6 +1295,17 @@ impl App {
                     view: false,
                 });
             }
+            SubAction::Prompt { command, prompt } => {
+                let saved_query = std::mem::take(&mut self.query);
+                self.last_query.clear();
+                self.message = None;
+                self.focus_search = true;
+                self.prompt = Some(PromptSession {
+                    prompt: prompt.clone(),
+                    command: command.clone(),
+                    saved_query,
+                });
+            }
             SubAction::Shell {
                 command,
                 on_output,
@@ -1328,6 +1368,10 @@ impl App {
         self.pending_shell = None;
         self.pending_search = None;
         if let Some(session) = self.search.take() {
+            self.query = session.saved_query;
+            self.last_query = self.query.clone();
+        }
+        if let Some(session) = self.prompt.take() {
             self.query = session.saved_query;
             self.last_query = self.query.clone();
         }
@@ -1565,6 +1609,49 @@ impl App {
         });
         if let Some((select, line)) = chosen {
             self.run_search_selection(&select, &line, ctl);
+        }
+    }
+
+    /// Draws the prompt-mode panel (the input itself is the top search box).
+    fn show_prompt_panel(&self, ui: &mut egui::Ui) {
+        if let Some(message) = &self.message {
+            ui.label(RichText::new(message).color(self.theme.accent));
+            ui.add_space(6.0);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Enter to run  ·  Esc to go back").color(self.theme.muted));
+    }
+
+    /// Key handling while a prompt action is asking for one line of text.
+    fn handle_prompt_keys(&mut self, ctx: &Context, escape: bool, enter: bool, ctl: &mut Control) {
+        if self.prompt.is_none() {
+            return;
+        }
+        if escape {
+            if let Some(session) = self.prompt.take() {
+                self.query = session.saved_query;
+                self.last_query = self.query.clone();
+            }
+            self.message = None;
+            ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID)));
+            return;
+        }
+        if enter {
+            let input = self.query.clone();
+            if input.trim().is_empty() {
+                return;
+            }
+            let Some(session) = self.prompt.as_ref() else {
+                return;
+            };
+            let command = session.command.clone();
+            let saved_query = session.saved_query.clone();
+            match crate::launch::spawn_shell(&command, &input, &saved_query) {
+                Ok(()) => ctl.close_with(0),
+                Err(reason) => {
+                    self.message = Some(format!("could not run the prompt command: {reason}"));
+                }
+            }
         }
     }
 
@@ -2212,15 +2299,19 @@ impl Ui for App {
 
         let theme = self.theme;
         let search_id = Id::new(SEARCH_ID);
-        let search_active = self.search.is_some();
+        let input_active = self.search.is_some() || self.prompt.is_some();
         let placeholder = self
-            .search
+            .prompt
             .as_ref()
             .map(|session| session.prompt.clone())
+            .or_else(|| self.search.as_ref().map(|session| session.prompt.clone()))
             .unwrap_or_else(|| "Search applications  (: for commands, ? for help)".to_owned());
-        // The search box is inert in menu mode except in a search-action view.
-        let typing = search_active
-            || (self.vim.mode() == Mode::Insert && !self.show_help && !self.menu_mode);
+        // The search box is inert in menu mode except in search/prompt views.
+        let typing =
+            input_active || (self.vim.mode() == Mode::Insert && !self.show_help && !self.menu_mode);
+        if ctx.input(|i| i.pointer.any_click()) {
+            self.selection_visible = true;
+        }
         let mut click = None;
         let mut picked_command = None;
         let mut reorder_clicked = None;
@@ -2261,6 +2352,8 @@ impl Ui for App {
                 .show(ui, |ui| {
                     if self.show_help {
                         help::show(ui, &theme, self.vim.enabled());
+                    } else if self.prompt.is_some() {
+                        self.show_prompt_panel(ui);
                     } else if self.search.is_some() {
                         search_clicked = self.show_search_panel(ui);
                     } else if self.menu_mode {
@@ -2437,6 +2530,34 @@ mod tests {
         assert!(max_right <= panel_width, "tiles overflow: {max_right}");
         let rows: std::collections::BTreeSet<i32> = rects.iter().map(|r| r.top() as i32).collect();
         assert_eq!(rows.len(), 3, "12 tiles in 5 columns should make 3 rows");
+    }
+
+    #[test]
+    fn selection_tint_starts_hidden_and_reveals_on_interaction() {
+        let entry = |id: &str, name: &str| Entry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            generic: None,
+            comment: None,
+            keywords: Vec::new(),
+            categories: Vec::new(),
+            icon: None,
+            exec: vec![id.to_owned()],
+            terminal: false,
+        };
+        let mut app = App::fixture(
+            Config::default(),
+            State::fixture(&["firefox"], &[]),
+            vec![entry("firefox", "Firefox"), entry("notes", "Notes")],
+            Theme::new(palette::fallback(), 0.82),
+            IconCache::fixture(),
+        );
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.visible.len(), 2);
+        assert!(!app.selection_visible);
+        app.move_selection(Move::Right);
+        assert!(app.selection_visible);
+        assert_eq!(app.selected, 1);
     }
 
     /// A minimal app for menu-logic tests: no entries, empty state, and the
@@ -3081,6 +3202,70 @@ mod tests {
         assert!(app.search.is_none());
         assert_eq!(app.query, "old");
         assert!(app.menu_mode);
+    }
+
+    #[test]
+    fn prompt_action_opens_prompt_and_escape_restores_query() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "notify",
+                SubAction::Prompt {
+                    command: "true".to_owned(),
+                    prompt: "Notification text".to_owned(),
+                },
+            )],
+        )]);
+        app.query = "old".to_owned();
+        app.last_query = "old".to_owned();
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+        app.menu_open_or_activate(0, &mut ctl);
+
+        let session = app.prompt.as_ref().expect("prompt session");
+        assert_eq!(session.prompt, "Notification text");
+        assert_eq!(session.saved_query, "old");
+        assert_eq!(app.query, "");
+
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Escape);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.query, "old");
+        assert!(app.menu_mode);
+    }
+
+    #[test]
+    fn prompt_enter_ignores_empty_and_runs_nonempty() {
+        let mut app = menu_test_app(vec![test_sub(
+            "main",
+            "Main",
+            vec![(
+                "notify",
+                SubAction::Prompt {
+                    command: "true".to_owned(),
+                    prompt: "Message".to_owned(),
+                },
+            )],
+        )]);
+        app.menu_mode = true;
+        app.menu_stack = vec![MenuView::Menus, MenuView::Sub(0)];
+        let mut ctl = Control::default();
+        app.menu_open_or_activate(0, &mut ctl);
+
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Enter);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(!ctl.should_close, "empty prompt input is ignored");
+        assert!(app.prompt.is_some());
+
+        app.query = "hello".to_owned();
+        let ctx = egui::Context::default();
+        press_key(&ctx, egui::Key::Enter);
+        app.handle_keys(&ctx, &mut ctl);
+        assert!(ctl.should_close, "non-empty prompt runs the command");
     }
 
     #[test]

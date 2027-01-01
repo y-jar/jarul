@@ -93,6 +93,10 @@ pub enum SubAction {
         select: String,
         timeout_ms: Option<u64>,
     },
+    /// Ask for one line of text, then run `command` detached with
+    /// JARUL_SELECTION set to the entered text and JARUL_QUERY to the
+    /// pre-prompt query.
+    Prompt { command: String, prompt: String },
     /// Run a shell command via `sh -c`. See the module docs for `on_output`.
     Shell {
         command: String,
@@ -310,6 +314,11 @@ fn parse_action(action: &toml::Table) -> Result<SubAction, String> {
         "submenu" => Ok(SubAction::Submenu {
             menu: required_str(action, "menu")?,
         }),
+        "prompt" => {
+            let command = required_str(action, "command")?;
+            let prompt = optional_str(action, "prompt")?.unwrap_or_else(|| "Enter text".to_owned());
+            Ok(SubAction::Prompt { command, prompt })
+        }
         "search" => {
             let command = required_str(action, "command")?;
             let prompt =
@@ -787,6 +796,33 @@ action.timeout_ms = 5000
             SubAction::Search { prompt, .. } => assert_eq!(prompt, "Find stuff"),
             other => panic!("unexpected action {other:?}"),
         }
+    }
+
+    #[test]
+    fn prompt_action_parses_with_default_and_custom_prompt() {
+        let text = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"Notify\"\naction.type = \"prompt\"\naction.command = \"notify-send hi \\\"$JARUL_SELECTION\\\"\"\n";
+        let (sub, notes) = Sub::parse(text, "x");
+        assert!(notes.is_empty(), "{notes:?}");
+        match &sub.unwrap().items[0].action {
+            SubAction::Prompt { command, prompt } => {
+                assert!(command.contains("JARUL_SELECTION"));
+                assert_eq!(prompt, "Enter text");
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let custom = "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"Notify\"\naction.type = \"prompt\"\naction.prompt = \"Message\"\naction.command = \"true\"\n";
+        let (sub, _) = Sub::parse(custom, "x");
+        match &sub.unwrap().items[0].action {
+            SubAction::Prompt { prompt, .. } => assert_eq!(prompt, "Message"),
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let missing =
+            "[menu]\ntitle = \"X\"\n[[item]]\nlabel = \"Notify\"\naction.type = \"prompt\"\n";
+        let (sub, notes) = Sub::parse(missing, "x");
+        assert!(sub.is_none());
+        assert!(notes[0].contains("command"), "{notes:?}");
     }
 
     #[test]
