@@ -268,10 +268,20 @@ impl FramePacing {
     }
 }
 
+/// Maximum time to wait for a free shm buffer during close animation. The
+/// animation itself takes about 200 ms; a busy compositor must not be able to
+/// leave a live, black overlay forever.
+const CLOSE_ANIMATION_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn close_animation_expired(started: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(started) >= CLOSE_ANIMATION_TIMEOUT
+}
+
 /// In-flight CPU pixelate-out animation.
 struct CloseAnimation {
     snapshot: Pixelate,
     next_level: usize,
+    started: Instant,
 }
 
 /// All window state shared by the Wayland callbacks and the render loop.
@@ -490,6 +500,7 @@ impl State {
         self.close_animation = Some(CloseAnimation {
             snapshot,
             next_level: 0,
+            started: Instant::now(),
         });
         self.advance_close_animation();
     }
@@ -502,8 +513,8 @@ impl State {
         });
     }
 
-    /// Draws the next mosaic level into a free buffer; retries briefly when
-    /// both buffers are still held by the compositor.
+    /// Draws the next mosaic level into a free buffer; retries until the
+    /// bounded close-animation deadline when both buffers are still held.
     fn advance_close_animation(&mut self) {
         let Some(next_level) = self.close_animation.as_ref().map(|a| a.next_level) else {
             return;
@@ -518,7 +529,16 @@ impl State {
             return;
         }
         let Some(buffer_index) = self.free_buffer_index() else {
-            self.schedule_close_animation_tick(Duration::from_millis(1));
+            let expired = self.close_animation.as_ref().is_some_and(|animation| {
+                close_animation_expired(animation.started, Instant::now())
+            });
+            if expired {
+                self.close_animation = None;
+                self.dirty = false;
+                self.loop_signal.stop();
+            } else {
+                self.schedule_close_animation_tick(Duration::from_millis(1));
+            }
             return;
         };
         let (width, height, stride) = match buffer_layout(self.logical_size, self.scale) {
@@ -1094,7 +1114,11 @@ sctk::delegate_dispatch2!(State);
 
 #[cfg(test)]
 mod tests {
-    use super::{buffer_layout, cursor_rectangle, printable_text, scroll_delta, FramePacing};
+    use super::{
+        buffer_layout, close_animation_expired, cursor_rectangle, printable_text, scroll_delta,
+        FramePacing, CLOSE_ANIMATION_TIMEOUT,
+    };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn frame_pacing_allows_one_outstanding_commit() {
@@ -1113,6 +1137,17 @@ mod tests {
         pacing.frame_done();
         pacing.frame_done();
         assert!(pacing.may_commit());
+    }
+
+    #[test]
+    fn close_animation_wait_is_bounded() {
+        let now = Instant::now();
+        assert!(!close_animation_expired(now, now));
+        assert!(!close_animation_expired(
+            now - Duration::from_millis(100),
+            now
+        ));
+        assert!(close_animation_expired(now - CLOSE_ANIMATION_TIMEOUT, now));
     }
 
     #[test]
