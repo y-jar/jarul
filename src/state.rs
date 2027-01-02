@@ -93,7 +93,7 @@ impl State {
         }
     }
 
-    /// Favorite ids in the order they were added.
+    /// Favorite ids in their saved display order.
     pub fn favorites(&self) -> &[String] {
         &self.pins
     }

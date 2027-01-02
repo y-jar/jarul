@@ -48,12 +48,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "remove every favorite",
     },
     CommandSpec {
-        name: "reorder",
-        aliases: &[],
-        usage: "reorder",
-        summary: "drag favorites (or h/l) into a new order",
-    },
-    CommandSpec {
         name: "menu",
         aliases: &[],
         usage: "menu",
@@ -74,7 +68,6 @@ pub enum Command {
     SetLayout(Layout),
     SetColumns(u32),
     ClearFavorites,
-    Reorder,
     /// Open the user-authored subs menus (`:menu`).
     Menu,
     Quit,
@@ -126,7 +119,6 @@ fn build(name: &str, argument: Option<&str>) -> Result<Command, CommandError> {
             _ => Err(usage_error()),
         },
         "clear-favorites" => Ok(Command::ClearFavorites),
-        "reorder" => Ok(Command::Reorder),
         "menu" => Ok(Command::Menu),
         "quit" => Ok(Command::Quit),
         other => unreachable!("command `{other}` is in COMMANDS but not handled in build()"),
@@ -208,6 +200,12 @@ mod tests {
     fn unknown_and_empty_commands_error() {
         assert!(matches!(parse(":nope"), Some(Err(_))));
         assert!(matches!(parse(":"), Some(Err(_))));
+    }
+
+    #[test]
+    fn reorder_is_not_a_command() {
+        assert!(matches!(parse(":reorder"), Some(Err(_))));
+        assert!(!COMMANDS.iter().any(|spec| spec.name == "reorder"));
     }
 
     #[test]

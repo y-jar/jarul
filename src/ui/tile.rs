@@ -79,7 +79,7 @@ pub fn truncate(text: &str, max: usize) -> String {
 /// Allocates `size`, paints the tile and returns its response.
 ///
 /// `sense` decides what the tile reacts to: `click` for launch/favorite, or
-/// `click_and_drag` for the reorder strip. The caller decides what clicks mean
+/// `click_and_drag` for the continuous favorites group. The caller decides what clicks mean
 /// and whether to scroll the response into view.
 pub fn tile(
     ui: &mut Ui,

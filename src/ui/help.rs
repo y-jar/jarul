@@ -29,6 +29,10 @@ const BINDINGS: &[Binding] = &[
         effect: "favorite or unfavorite (star)",
     },
     Binding {
+        keys: "Drag a favorite",
+        effect: "reorder favorites in the grid",
+    },
+    Binding {
         keys: "Esc",
         effect: "close (vim: leave typing mode first)",
     },

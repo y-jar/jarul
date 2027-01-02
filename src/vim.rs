@@ -32,8 +32,6 @@ pub enum Action {
     },
     /// Return to typing with the search box pre-filled with `:`.
     EnterCommand,
-    /// Enter favorites reorder mode (the `x p` chord, normal mode only).
-    EnterReorderMode,
     ShowHelp,
     Close,
 }
@@ -42,7 +40,7 @@ pub enum Action {
 pub struct Vim {
     enabled: bool,
     mode: Mode,
-    /// First key of a pending two-key chord: `g` (for `gg`) or `x` (for `x p`).
+    /// First key of a pending two-key chord: `g` for `gg`.
     pending: Option<char>,
 }
 
@@ -89,13 +87,11 @@ impl Vim {
         }
 
         if let Some(first) = self.pending.take() {
-            match (first, ch) {
-                ('g', 'g') => return Action::Move(Move::First),
-                ('x', 'p') => return Action::EnterReorderMode,
-                // Not a recognized continuation: cancel the chord and fall
-                // through so `ch` is handled normally (e.g. `x j` moves down).
-                _ => {}
+            if let ('g', 'g') = (first, ch) {
+                return Action::Move(Move::First);
             }
+            // Not a recognized continuation: cancel the chord and fall
+            // through so `ch` is handled normally (e.g. `g j` moves down).
         }
 
         let action = match ch {
@@ -112,10 +108,6 @@ impl Vim {
             'q' => Action::Close,
             'g' => {
                 self.pending = Some('g');
-                Action::None
-            }
-            'x' => {
-                self.pending = Some('x');
                 Action::None
             }
             _ => Action::None,
@@ -192,19 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn x_p_enters_reorder_mode_and_stays_normal() {
+    fn x_does_not_start_a_reorder_chord() {
         let mut vim = normal();
         assert_eq!(vim.on_char('x'), Action::None);
-        assert_eq!(vim.on_char('p'), Action::EnterReorderMode);
-        // Reorder mode is a normal-mode sub-state; vim stays in Normal.
-        assert_eq!(vim.mode(), Mode::Normal);
-    }
-
-    #[test]
-    fn x_then_other_key_cancels_chord() {
-        let mut vim = normal();
-        vim.on_char('x');
-        assert_eq!(vim.on_char('j'), Action::Move(Move::Down));
+        assert_eq!(vim.on_char('p'), Action::None);
     }
 
     #[test]

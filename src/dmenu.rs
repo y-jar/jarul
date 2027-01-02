@@ -195,11 +195,7 @@ impl Dmenu {
                 self.focus_search = true;
             }
             Action::Close => ctl.close(),
-            Action::None
-            | Action::ToggleFavorite
-            | Action::EnterCommand
-            | Action::ShowHelp
-            | Action::EnterReorderMode => {}
+            Action::None | Action::ToggleFavorite | Action::EnterCommand | Action::ShowHelp => {}
         }
     }
 }

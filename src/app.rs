@@ -14,10 +14,10 @@
 //!
 //! # Visible list
 //!
-//! With an empty search the list is favorites (in the order they were added)
-//! followed by every other app alphabetically. With a search it is the ranked
-//! matches. Favorites are drawn with a star in both cases, and are part of the
-//! same grid so they can be reached with the keyboard.
+//! With an empty search the list is favorites (in the saved order) followed by
+//! every other app alphabetically. With a search it is the ranked matches.
+//! A continuous results grid keeps favorites in their saved group and provides
+//! direct drag reordering without changing either result order.
 
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,101 @@ fn grid_drop_target(pointer: Pos2, cells: &[Option<Rect>], from: usize) -> Optio
         }
     }
     target
+}
+
+/// Which sides of a favorite cell are shared with another favorite cell:
+/// above, below, left, and right. This lets the outline follow a partial row
+/// instead of stopping at an arbitrary straight separator.
+fn favorite_neighbors(position: usize, favorite_count: usize, columns: usize) -> [bool; 4] {
+    if columns == 0 {
+        return [false; 4];
+    }
+    let above = position >= columns && position - columns < favorite_count;
+    let below = position + columns < favorite_count;
+    let column = position % columns;
+    let left = column > 0 && position > 0 && position - 1 < favorite_count;
+    let right = column + 1 < columns && position + 1 < favorite_count;
+    [above, below, left, right]
+}
+
+/// Paints an accent outline around the favorite cells. The outline is purely
+/// painter-side, so it never consumes a grid slot or forces another row break.
+/// The small label covers a little of the bottom edge of the last favorite.
+fn paint_favorites_outline(
+    ui: &egui::Ui,
+    theme: &Theme,
+    cells: &[Rect],
+    favorite_count: usize,
+    columns: usize,
+) {
+    const LABEL: &str = "Favorites <3";
+    const LABEL_WIDTH: f32 = 72.0;
+
+    let favorite_count = favorite_count.min(cells.len());
+    if favorite_count == 0 || columns == 0 {
+        return;
+    }
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(1.0_f32, theme.accent);
+    let expansion = TILE_GAP * 0.5;
+    for (position, &rect) in cells.iter().enumerate().take(favorite_count) {
+        let expanded = Rect::from_min_max(
+            egui::pos2(rect.left() - expansion, rect.top() - expansion),
+            egui::pos2(rect.right() + expansion, rect.bottom() + expansion),
+        );
+        let [above, below, left, right] = favorite_neighbors(position, favorite_count, columns);
+        if !above {
+            painter.line_segment(
+                [
+                    egui::pos2(expanded.left(), expanded.top()),
+                    egui::pos2(expanded.right(), expanded.top()),
+                ],
+                stroke,
+            );
+        }
+        if !below {
+            painter.line_segment(
+                [
+                    egui::pos2(expanded.left(), expanded.bottom()),
+                    egui::pos2(expanded.right(), expanded.bottom()),
+                ],
+                stroke,
+            );
+        }
+        if !left {
+            painter.line_segment(
+                [
+                    egui::pos2(expanded.left(), expanded.top()),
+                    egui::pos2(expanded.left(), expanded.bottom()),
+                ],
+                stroke,
+            );
+        }
+        if !right {
+            painter.line_segment(
+                [
+                    egui::pos2(expanded.right(), expanded.top()),
+                    egui::pos2(expanded.right(), expanded.bottom()),
+                ],
+                stroke,
+            );
+        }
+    }
+
+    let last = cells[favorite_count - 1];
+    let label_y = last.bottom() + expansion;
+    let label_rect = Rect::from_min_size(
+        egui::pos2(last.left(), label_y - 5.0),
+        Vec2::new(LABEL_WIDTH, 10.0),
+    );
+    painter.rect_filled(label_rect, 2.0, theme.panel);
+    painter.text(
+        egui::pos2(last.left() + 2.0, label_y),
+        egui::Align2::LEFT_CENTER,
+        LABEL,
+        FontId::proportional(9.0),
+        theme.accent,
+    );
 }
 
 /// The foreground paint layer the drag ghost and splash are drawn on, so they
@@ -284,13 +379,8 @@ pub struct App {
     /// The query was replaced by code (command completion): put the text
     /// cursor after the last character on the next frame.
     cursor_to_end: bool,
-    /// Favorites reorder mode (the `x p` chord): the panel shows a favorites
-    /// strip and `h`/`l` (or the arrow keys) move the selected favorite.
-    reorder_mode: bool,
-    /// Index into the favorites list selected in reorder mode.
-    reorder_index: usize,
-    /// Index of the favorite being dragged in reorder mode (`None` when not
-    /// dragging). When `Some`, the tile at this index shows its pixelated
+    /// Index of the favorite being dragged in the continuous favorites group
+    /// (`None` when not dragging). When `Some`, the tile at this index shows its pixelated
     /// "stamp" and [`Self::draw_drag_ghost`] follows the pointer.
     drag_from: Option<usize>,
     /// When the current drag started, or `None` when not dragging. Drives the
@@ -348,8 +438,6 @@ impl App {
         let icons = IconCache::new(config.icon_theme.clone());
 
         let mut app = App {
-            reorder_mode: false,
-            reorder_index: 0,
             drag_from: None,
             drag_started_at: None,
             splash: None,
@@ -401,8 +489,6 @@ impl App {
         icons: IconCache,
     ) -> App {
         let mut app = App {
-            reorder_mode: false,
-            reorder_index: 0,
             drag_from: None,
             drag_started_at: None,
             splash: None,
@@ -592,17 +678,6 @@ impl App {
                 self.state.clear_favorites();
                 self.finish_command();
             }
-            Command::Reorder => {
-                if self.state.favorites().is_empty() {
-                    // Keep the query so the hint renders like a command error.
-                    self.message = Some("no favorites to reorder".to_owned());
-                } else {
-                    self.reorder_mode = true;
-                    self.reorder_index = 0;
-                    self.drag_from = None;
-                    self.finish_command();
-                }
-            }
             Command::Menu => {
                 if self.subs.is_empty() {
                     // Keep the query so the hint renders like a command error.
@@ -715,36 +790,6 @@ impl App {
                 self.focus_search = true;
             }
             ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID)));
-            return;
-        }
-
-        // Reorder mode: `h`/`l` (or the arrow keys) move the selected favorite;
-        // Esc saves and returns to normal mode. Every other key is ignored.
-        if self.reorder_mode {
-            if escape {
-                self.reorder_mode = false;
-                // An interrupted drag (Esc mid-drag) must not leave a stale
-                // highlight behind for the next time reorder mode is opened.
-                self.drag_from = None;
-                return;
-            }
-            let mut movement = None;
-            if left {
-                movement = Some(Move::Left);
-            }
-            if right {
-                movement = Some(Move::Right);
-            }
-            for &ch in &typed {
-                match ch {
-                    'h' => movement = Some(Move::Left),
-                    'l' => movement = Some(Move::Right),
-                    _ => {}
-                }
-            }
-            if let Some(movement) = movement {
-                self.move_selected_favorite(movement);
-            }
             return;
         }
 
@@ -947,13 +992,6 @@ impl App {
                 self.query = commands::PREFIX.to_string();
                 self.focus_search = true;
             }
-            Action::EnterReorderMode => {
-                if !self.state.favorites().is_empty() {
-                    self.reorder_mode = true;
-                    self.reorder_index = 0;
-                    self.drag_from = None;
-                }
-            }
             Action::ShowHelp => self.show_help = true,
             Action::Close => ctl.close(),
         }
@@ -961,10 +999,15 @@ impl App {
 
     // ------------------------------------------------------------- drawing
 
-    /// Draws the results (grid or list) and returns any mouse click.
-    fn show_results(&mut self, ui: &mut egui::Ui, ctx: &Context) -> Option<Click> {
+    /// Draws the continuous results grid or list. In the empty-query order,
+    /// favorites occupy the leading group and only those tiles can be dragged;
+    /// an adaptive outline marks the boundary. Search results stay ranked and
+    /// click-only. Returns any mouse click and whether a drop changed the
+    /// saved favorite order.
+    fn show_results(&mut self, ui: &mut egui::Ui, ctx: &Context) -> (Option<Click>, bool) {
         let columns = self.columns();
         let layout = self.config.layout;
+        let empty_query = self.query.trim().is_empty();
         let App {
             entries,
             visible,
@@ -974,10 +1017,51 @@ impl App {
             selected,
             selection_visible,
             scroll_to_selection,
+            drag_from,
+            drag_started_at,
+            splash,
             ..
         } = self;
 
+        // `default_order` puts valid favorites first. Keep the mapping back to
+        // pins.toml indices so missing desktop entries cannot shift a drop.
+        let favorite_state_indices: Vec<usize> = if empty_query {
+            state
+                .favorites()
+                .iter()
+                .enumerate()
+                .filter_map(|(state_index, id)| {
+                    entries
+                        .iter()
+                        .position(|entry| &entry.id == id)
+                        .map(|_| state_index)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let favorite_count = if empty_query {
+            visible
+                .iter()
+                .take_while(|&&entry_index| state.is_favorite(&entries[entry_index].id))
+                .count()
+        } else {
+            0
+        };
+        let favorite_state_indices = favorite_state_indices
+            .into_iter()
+            .take(favorite_count)
+            .collect::<Vec<_>>();
+        let favorite_entry_indices = visible[..favorite_count].to_vec();
+        if favorite_count == 0 {
+            *drag_from = None;
+            *drag_started_at = None;
+        }
+
         let mut click = None;
+        let mut reordered = false;
+        let mut cell_rects: Vec<Option<Rect>> = Vec::with_capacity(favorite_count);
+        let mut drag_started: Option<usize> = None;
         ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
 
         let (kind, tile_width, tile_height) = match layout {
@@ -987,13 +1071,23 @@ impl App {
             }
             Layout::List => (TileKind::Row, ui.available_width(), ROW_HEIGHT),
         };
-
         let tile_size = Vec2::new(tile_width, tile_height);
-        for (row_number, row) in visible.chunks(columns).enumerate() {
+
+        // Keep the normal continuous wrapping. The favorites outline is
+        // painted from the resulting cell rectangles after all tiles draw.
+        let rows: Vec<&[usize]> = visible.chunks(columns).collect();
+        let mut grid_rects: Vec<Rect> = Vec::with_capacity(visible.len());
+        let level = pixel_level(*drag_started_at);
+        let mut position = 0;
+
+        for row in rows.iter() {
             ui.horizontal(|ui| {
-                for (column, &entry_index) in row.iter().enumerate() {
-                    let position = row_number * columns + column;
+                for &entry_index in row.iter() {
+                    let current_position = position;
+                    position += 1;
                     let entry = &entries[entry_index];
+                    let draggable = current_position < favorite_count;
+                    let dragged = draggable && *drag_from == Some(current_position);
                     // Do not decode icons for tiles outside the scroll
                     // viewport; they would all be loaded on the first frame
                     // of an empty query and inflate memory.
@@ -1001,7 +1095,14 @@ impl App {
                         ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
                     let icon_name = entry.icon.as_deref();
                     let (icon, accent) = if visible_tile {
-                        let icon = icons.texture(ctx, icon_name).map(|texture| texture.id());
+                        let icon = if dragged {
+                            icons
+                                .pixelated_ladder(icon_name)
+                                .and_then(|ladder| ladder.get(level))
+                                .map(|texture| texture.id())
+                        } else {
+                            icons.texture(ctx, icon_name).map(|texture| texture.id())
+                        };
                         // Highlight with the icon's own vibe; colorless icons
                         // use the wallpaper/theme accent.
                         let accent = icons.accent(icon_name).unwrap_or(theme.accent);
@@ -1014,12 +1115,23 @@ impl App {
                         detail: entry.generic.as_deref(),
                         value: None,
                         icon,
-                        selected: position == *selected && *selection_visible,
+                        selected: (current_position == *selected && *selection_visible) || dragged,
                         favorite: state.is_favorite(&entry.id),
                         accent,
                     };
-                    let response = tile(ui, kind, tile_size, theme, &content, egui::Sense::click());
-
+                    let sense = if draggable {
+                        egui::Sense::click_and_drag()
+                    } else {
+                        egui::Sense::click()
+                    };
+                    let response = tile(ui, kind, tile_size, theme, &content, sense);
+                    grid_rects.push(response.rect);
+                    if draggable {
+                        cell_rects.push(Some(response.rect));
+                    }
+                    if draggable && response.drag_started() {
+                        drag_started = Some(current_position);
+                    }
                     if response.clicked() {
                         click = Some(Click::Launch(entry_index));
                     }
@@ -1033,27 +1145,56 @@ impl App {
                 }
             });
         }
-        click
-    }
 
-    /// Moves the favorite selected in reorder mode one slot left or right and
-    /// persists the new order.
-    fn move_selected_favorite(&mut self, movement: Move) {
-        let delta = match movement {
-            Move::Left => -1_i64,
-            Move::Right => 1,
-            _ => return,
-        };
-        let len = self.state.favorites().len();
-        if len == 0 {
-            return;
+        if let Some(index) = drag_started {
+            *drag_from = Some(index);
+            *drag_started_at = Some(Instant::now());
         }
-        let from = self.reorder_index.min(len - 1);
-        let to = (from as i64 + delta).clamp(0, len as i64 - 1) as usize;
-        if from != to {
-            self.state.move_favorite(from, to);
-            self.reorder_index = to;
+        // Releasing the pointer commits the drag: the tile lands in the cell
+        // under the pointer (or the nearest one), with a pixel-splash marking
+        // the spot it materializes in.
+        if let Some(from) = *drag_from {
+            if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+                let pointer = ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .unwrap_or(Pos2::new(f32::INFINITY, f32::INFINITY));
+                if let Some(to) = grid_drop_target(pointer, &cell_rects, from) {
+                    if from < favorite_entry_indices.len()
+                        && to < favorite_entry_indices.len()
+                        && from < favorite_state_indices.len()
+                        && to < favorite_state_indices.len()
+                    {
+                        let from_state = favorite_state_indices[from];
+                        let to_state = favorite_state_indices[to];
+                        if from_state != to_state {
+                            let origin = cell_rects
+                                .get(to)
+                                .and_then(|cell| cell.as_ref())
+                                .map_or(pointer, |rect| rect.center());
+                            let accent = entries[favorite_entry_indices[from]]
+                                .icon
+                                .as_deref()
+                                .and_then(|icon| icons.accent(Some(icon)))
+                                .unwrap_or(theme.accent);
+                            state.move_favorite(from_state, to_state);
+                            reordered = true;
+                            *splash = Some(DragSplash::new(origin, accent));
+                        }
+                    }
+                }
+                *drag_from = None;
+                *drag_started_at = None;
+                // Releasing a drag is not a click: do not launch or toggle the
+                // favorite under the pointer.
+                click = None;
+            }
         }
+
+        if favorite_count > 0 && favorite_count < visible.len() {
+            paint_favorites_outline(ui, theme, &grid_rects, favorite_count, columns);
+        }
+
+        (click, reordered)
     }
 
     // ----------------------------------------------------------------- menus
@@ -1254,9 +1395,9 @@ impl App {
                     Some(Err(error)) => self.message = Some(error.0),
                     None => {}
                 }
-                // A command that opens another mode (reorder, help) must not
-                // leave the menu stacked underneath it.
-                if self.reorder_mode || self.show_help {
+                // A command that opens another mode (help) must not leave the
+                // menu stacked underneath it.
+                if self.show_help {
                     self.menu_mode = false;
                     self.reset_shell_state();
                 }
@@ -1967,155 +2108,6 @@ impl App {
         );
         clicked
     }
-    /// Draws the favorites grid in reorder mode and returns the index clicked
-    /// (if any). The caller applies it to `reorder_index` after drawing, so the
-    /// mutable borrow ends before the field is written.
-    ///
-    /// Favorites wrap onto as many rows as needed (the configured column count)
-    /// inside the vertical results scroller.
-    ///
-    /// # The drag visual, in three parts
-    ///
-    /// Dragging a favorite with the mouse plays a three-stage pixelate
-    /// indicator, spread across this function and [`Self::draw_drag_overlay`]:
-    ///
-    /// 1. **Stamp** (drawn here): the grabbed tile's icon swaps to its
-    ///    pixelated ladder texture and ramps fine → coarse, freezing at big
-    ///    pixels. It marks the spot the item is being moved *from*.
-    /// 2. **Ghost** ([`Self::draw_drag_ghost`]): a pixelated mini-tile follows
-    ///    the pointer, so the user sees what they are carrying.
-    /// 3. **Splash** ([`Self::draw_drag_overlay`]): on release a burst of
-    ///    pixels marks the spot the item materialized in.
-    ///
-    /// `h`/`l` and the arrow keys move the selected favorite one slot at a
-    /// time; the vim path stays simple and plays no drag visual.
-    fn show_reorder_strip(&mut self, ui: &mut egui::Ui, ctx: &Context) -> Option<usize> {
-        let columns = self.columns();
-        let App {
-            entries,
-            icons,
-            theme,
-            state,
-            reorder_index,
-            drag_from,
-            drag_started_at,
-            splash,
-            ..
-        } = self;
-
-        let favorites: Vec<String> = state.favorites().to_vec();
-        let tile_width = grid_tile_width(ui.available_width(), columns);
-        let tile_size = Vec2::new(tile_width, GRID_TILE_HEIGHT);
-        // Ladder level the grabbed tile (and the ghost) show this frame.
-        let level = pixel_level(*drag_started_at);
-        let mut clicked = None;
-        // One entry per favorite in layout order (`None` for a missing entry),
-        // so `grid_drop_target` can map a cell back to its favorites index.
-        let mut cell_rects: Vec<Option<Rect>> = Vec::with_capacity(favorites.len());
-        let mut drag_started: Option<usize> = None;
-
-        ui.spacing_mut().item_spacing = Vec2::splat(TILE_GAP);
-        for (row_number, row) in favorites.chunks(columns).enumerate() {
-            ui.horizontal(|ui| {
-                for (column, id) in row.iter().enumerate() {
-                    let index = row_number * columns + column;
-                    let Some(entry) = entries.iter().find(|entry| &entry.id == id) else {
-                        cell_rects.push(None);
-                        continue;
-                    };
-                    let icon_name = entry.icon.as_deref();
-                    let visible_tile =
-                        ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, tile_size));
-                    // The dragged tile shows its frozen pixelated stamp; every
-                    // other tile shows its normal icon.
-                    let dragged = *drag_from == Some(index);
-                    let (icon, accent) = if visible_tile {
-                        let icon = if dragged {
-                            icons
-                                .pixelated_ladder(icon_name)
-                                .and_then(|ladder| ladder.get(level))
-                                .map(|texture| texture.id())
-                        } else {
-                            icons.texture(ctx, icon_name).map(|texture| texture.id())
-                        };
-                        let accent = icons.accent(icon_name).unwrap_or(theme.accent);
-                        (icon, accent)
-                    } else {
-                        (None, theme.accent)
-                    };
-                    let content = Tile {
-                        name: &entry.name,
-                        detail: None,
-                        value: None,
-                        icon,
-                        selected: index == *reorder_index || dragged,
-                        favorite: true,
-                        accent,
-                    };
-                    let response = tile(
-                        ui,
-                        TileKind::Grid,
-                        tile_size,
-                        theme,
-                        &content,
-                        egui::Sense::click_and_drag(),
-                    );
-                    cell_rects.push(Some(response.rect));
-                    if response.drag_started() {
-                        drag_started = Some(index);
-                    }
-                    if response.clicked() {
-                        clicked = Some(index);
-                    }
-                    if index == *reorder_index {
-                        response.scroll_to_me(None);
-                    }
-                }
-            });
-        }
-
-        if let Some(index) = drag_started {
-            *drag_from = Some(index);
-            *drag_started_at = Some(Instant::now());
-        }
-        // Releasing the pointer commits the drag: the tile lands in the cell
-        // under the pointer (or the nearest one), with a pixel-splash marking
-        // the spot it materializes in.
-        if let Some(from) = *drag_from {
-            if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
-                let pointer = ctx
-                    .input(|i| i.pointer.interact_pos())
-                    .unwrap_or(Pos2::new(f32::INFINITY, f32::INFINITY));
-                if let Some(to) = grid_drop_target(pointer, &cell_rects, from) {
-                    let origin = cell_rects
-                        .get(to)
-                        .and_then(|cell| cell.as_ref())
-                        .map_or(pointer, |rect| rect.center());
-                    let accent = entries
-                        .iter()
-                        .find(|entry| entry.id == favorites[from])
-                        .and_then(|entry| icons.accent(entry.icon.as_deref()))
-                        .unwrap_or(theme.accent);
-                    state.move_favorite(from, to);
-                    *reorder_index = to;
-                    *splash = Some(DragSplash::new(origin, accent));
-                }
-                *drag_from = None;
-                *drag_started_at = None;
-                // Releasing a drag is not a click: suppress the selection so
-                // the caller does not overwrite the reorder_index set above.
-                clicked = None;
-            }
-        }
-
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new("Reorder favorites:  drag with the mouse, or h/l / \u{2190}/\u{2192}  \u{00b7}  Esc to save and exit")
-                .color(theme.muted),
-        );
-        clicked
-    }
-
     /// Draws the drag ghost (the pixelated tile following the pointer) and the
     /// drop pixel-splash on top of everything, drives repaints while either is
     /// animating, and clears a finished splash. Called once per frame after the
@@ -2125,7 +2117,21 @@ impl App {
             self.splash = None;
         }
 
-        if self.reorder_mode && self.drag_from.is_some() {
+        // The draggable favorite group only exists in the empty-query normal
+        // panel. Cancel a drag if another panel or a search took over while
+        // the pointer was down, so no ghost follows it into another view.
+        let app_panel = !self.show_help
+            && self.search.is_none()
+            && self.prompt.is_none()
+            && !self.menu_mode
+            && self.query.trim().is_empty()
+            && !self.visible.is_empty();
+        if !app_panel {
+            self.drag_from = None;
+            self.drag_started_at = None;
+        }
+
+        if self.drag_from.is_some() {
             if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
                 self.draw_drag_ghost(ctx, pointer);
             }
@@ -2160,12 +2166,12 @@ impl App {
     /// favorite is being dragged, so the user sees what they are moving.
     fn draw_drag_ghost(&self, ctx: &Context, pointer: Pos2) {
         let Some(from) = self.drag_from else { return };
-        let Some(favorite) = self.state.favorites().get(from) else {
+        // Drag indices are positions in the visible favorite group, not raw
+        // pins.toml indices (which can include missing desktop entries).
+        let Some(&entry_index) = self.visible.get(from) else {
             return;
         };
-        let Some(entry) = self.entries.iter().find(|entry| &entry.id == favorite) else {
-            return;
-        };
+        let entry = &self.entries[entry_index];
         let level = pixel_level(self.drag_started_at);
         let icon = self
             .icons
@@ -2314,9 +2320,12 @@ impl Ui for App {
         }
         let mut click = None;
         let mut picked_command = None;
-        let mut reorder_clicked = None;
         let mut menu_clicked = None;
         let mut search_clicked = None;
+        let mut favorites_reordered = false;
+        let selected_entry_id = self
+            .selected_entry()
+            .map(|index| self.entries[index].id.clone());
 
         Panel.show(ctx, &theme, |ui| {
             ui.horizontal(|ui| {
@@ -2358,14 +2367,14 @@ impl Ui for App {
                         search_clicked = self.show_search_panel(ui);
                     } else if self.menu_mode {
                         menu_clicked = self.show_menu_panel(ui, ctx);
-                    } else if self.reorder_mode {
-                        reorder_clicked = self.show_reorder_strip(ui, ctx);
                     } else if commands::is_command(self.query.trim()) {
                         picked_command = self.show_command_hints(ui);
                     } else if self.visible.is_empty() {
                         self.show_empty_message(ui);
                     } else {
-                        click = self.show_results(ui, ctx);
+                        let (results_click, reordered) = self.show_results(ui, ctx);
+                        favorites_reordered = reordered;
+                        click = results_click;
                     }
                 });
         });
@@ -2376,8 +2385,21 @@ impl Ui for App {
             ctx.memory_mut(|m| m.request_focus(search_id));
         }
 
-        if let Some(index) = reorder_clicked {
-            self.reorder_index = index;
+        if favorites_reordered {
+            // The strip reads `state.favorites()` directly, but the normal
+            // empty-query list also needs to pick up the new order. Search
+            // queries still go through the unchanged ranked `refresh` path.
+            self.refresh();
+            if let Some(id) = selected_entry_id {
+                if let Some(position) = self
+                    .visible
+                    .iter()
+                    .position(|&index| self.entries[index].id.as_str() == id.as_str())
+                {
+                    self.selected = position;
+                    self.scroll_to_selection = true;
+                }
+            }
         }
 
         if let Some(index) = menu_clicked {
@@ -2470,6 +2492,14 @@ mod tests {
     }
 
     #[test]
+    fn favorite_outline_neighbors_follow_partial_rows() {
+        assert_eq!(favorite_neighbors(0, 3, 2), [false, true, false, true]);
+        assert_eq!(favorite_neighbors(1, 3, 2), [false, false, true, false]);
+        assert_eq!(favorite_neighbors(2, 3, 2), [true, false, false, false]);
+        assert_eq!(favorite_neighbors(0, 3, 0), [false; 4]);
+    }
+
+    #[test]
     fn pixel_level_ramps_then_freezes() {
         // Not dragging: level 0 (the level is only drawn mid-drag anyway).
         assert_eq!(pixel_level(None), 0);
@@ -2558,6 +2588,45 @@ mod tests {
         app.move_selection(Move::Right);
         assert!(app.selection_visible);
         assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn search_order_is_independent_of_favorite_order() {
+        let entry = |id: &str, name: &str, keywords: &[&str]| Entry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            generic: None,
+            comment: None,
+            keywords: keywords
+                .iter()
+                .map(|keyword| (*keyword).to_owned())
+                .collect(),
+            categories: Vec::new(),
+            icon: None,
+            exec: vec![id.to_owned()],
+            terminal: false,
+        };
+        let entries = vec![
+            entry("zulu", "Zulu", &["alpha"]),
+            entry("alpha", "Alpha", &[]),
+        ];
+        let expected = {
+            let mut scorer = Scorer::new(Config::default().weights.clone());
+            rank(&mut scorer, &entries, "alpha", |_| 0, 50)
+        };
+        let mut app = App::fixture(
+            Config::default(),
+            State::fixture(&["zulu"], &[]),
+            entries,
+            Theme::new(palette::fallback(), 0.82),
+            IconCache::fixture(),
+        );
+
+        app.set_query_for_test("alpha");
+
+        assert_eq!(app.default_order(), vec![0, 1]);
+        assert_ne!(app.visible, app.default_order());
+        assert_eq!(app.visible, expected);
     }
 
     /// A minimal app for menu-logic tests: no entries, empty state, and the
@@ -3044,7 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_is_inert_in_help_reorder_and_shell_view() {
+    fn tab_is_inert_in_help_and_shell_view() {
         let mut ctl = Control::default();
 
         let mut helping = menu_test_app(test_tab_subs());
@@ -3054,14 +3123,6 @@ mod tests {
         helping.handle_keys(&ctx, &mut ctl);
         assert!(helping.show_help);
         assert!(!helping.menu_mode);
-
-        let mut reordering = menu_test_app(test_tab_subs());
-        reordering.reorder_mode = true;
-        let ctx = egui::Context::default();
-        press_key(&ctx, egui::Key::Tab);
-        reordering.handle_keys(&ctx, &mut ctl);
-        assert!(reordering.reorder_mode);
-        assert!(!reordering.menu_mode);
 
         let mut viewing = menu_test_app(test_tab_subs());
         viewing.menu_mode = true;
