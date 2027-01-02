@@ -1,7 +1,7 @@
 # jarul Specification (DRAFT v0)
 
 Status: draft, reconciled to the code and `plan.md` (2026-10-20).
-Repo: `~/kilnjar/reposjar/jarul`. Planned post-v1 features: section 15.
+Repo: `~/kilnjar/reposjar/jarul`. Feature decisions: section 15.
 Implementation plan: `plan.md`.
 
 ## 1. Purpose
@@ -40,10 +40,13 @@ using the jarwalls release mechanics.
   - Grid: fixed columns (`grid-columns`, default 5), icon + name per cell.
   - List: single column, icon + name + generic name, mirrors the old
     shelljar launcher visually.
-- Pinned apps (`favorites` in code) come first in the result order and are
-  drawn with a star badge inline with the results in v1. Pins are
-  order-preserving (append on pin, remove on unpin). The dedicated favorites
-  strip and drag-to-reorder are the decided post-v1 UI; see section 15.
+- Pinned apps (`favorites` in code) come first in the empty-query result order
+  and are drawn with a star badge inline with the results. One continuous grid
+  contains both groups, with a compact accent `Favorites <3` outline that
+  follows the favorite cells, including partial rows, without taking slots.
+  Only favorite tiles in that leading group are draggable. Pins are
+  order-preserving (append on pin, remove on unpin); search results keep their
+  weighted ranked order and are click-only. See section 15.
 - Keyboard-first: type to filter, arrows/Home/End to move, Enter to launch,
   Esc to close. Optional vim bindings behind `vim-bindings = true`
   (section 11): j/k move down/up, h/l move left/right, g/G jump first/last.
@@ -143,8 +146,9 @@ usage_boost(n) = min(n, 20) * 0.005       // capped, max 0.1, below the
 ```
 
 Empty query: no scoring. Entries sort alphabetically by name, with favorites
-first (section 3). Favored entries are shown inline with a star badge in v1;
-the dedicated favorites strip is post-v1 (section 15).
+first (section 3). Favored entries are shown inline with a star badge and the
+continuous grid uses an adaptive `Favorites <3` outline (section 15). A
+non-empty search keeps its ranked order and does not enable dragging.
 
 Result cap: top `result-limit` entries (config key, default 50) for a search
 query. An empty query shows the full alphabetical/favorites list.
@@ -301,16 +305,18 @@ touched by this change.
 - Usage boost is deliberately small; heavy users will not see dramatic
   reordering compared to shelljar's old `usage * 25` (section 6).
 
-## 15. Planned features (post-v1, decided)
+## 15. Features and decisions
 
 Decided after v1; implementation order and rationale in `plan.md`.
 
-- **Favorites strip + drag-to-reorder** (extends section 3). The dedicated
-  strip is the decided favorites UI. Reorder mode enters via the chord `x`
-  then `p`, normal mode only (insert mode types into the query); items
-  reorder by holding the left mouse button and dragging, or by keybinds in
-  reorder mode. `pins.toml` is already an ordered list, so reorder is a list
-  reorder plus the existing save. See plan.md section 6.1.
+- **Continuous favorites grid + adaptive outline** (extends section 3). The
+  empty-query grid puts favorites first, then other apps, with normal wrapping
+  within each group. A compact accent `Favorites <3` outline follows the
+  favorite cells, including partial rows, without consuming grid slots or
+  forcing a row break. Only leading favorite tiles are draggable; dropping one saves
+  the new order in `pins.toml`. Click launches a favorite and right-click
+  toggles its star. Search results keep their ranked order and are click-only.
+  There is no `:reorder` command or `x` `p` chord. See plan.md section 6.1.
 - **Tab menus** (new mode). Tab while the searchbar is focused switches
   between menus defined in `~/.config/jarul/menus/*.toml`: one menu per
   file, each self-declaring its items, layout, inputs and outputs (all

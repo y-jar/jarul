@@ -135,17 +135,17 @@ backend, not a hack.
 jarul-SPEC.draft.md has drifted from the code in three known places. Fix the
 spec before building on it as a reference:
 
-1. SPEC section 3 says pinned apps render as a strip above the results; the
-   code draws favorites inline with a star (src/app.rs `default_order`, star
-   badge in src/ui/tile.rs).
+1. SPEC section 3 originally described pinned apps as a strip above the
+   results; the code now uses one continuous grid with an adaptive favorites
+   outline (src/app.rs `show_results`, star badge in src/ui/tile.rs).
 2. SPEC section 7 lists `~/.cache/jarul/icons/` as a cache; the code never
    writes it (icons are decoded per run, per the src/icons.rs header comment).
 3. SPEC section 8 describes a median-cut quantizer; the code uses an OKLab
    hue-bucket dominant-color algorithm (src/palette.rs).
 
 Sequencing note: decisions 1, 2 and 4 (section 8) are made, so the spec should
-reflect the decided behavior (favorites strip, normal-mode-only reorder chord,
-directory-based menus) once, instead of fixing drift twice. The shell-action
+reflect the decided behavior (continuous favorites grid with an adaptive
+outline, directory-based menus) once, instead of fixing drift twice. The shell-action
 sketch is final (section 6.2); nothing is pending review.
 
 ### 0.5 Pre-migration cleanup (before step 1)
@@ -342,14 +342,18 @@ Both features are pure logic/UI and survive the migration untouched, which is
 why the migration goes first: build the risky foundation, then add features on
 top.
 
-### 6.1 Drag-to-reorder favorites
+### 6.1 Continuous favorites grid / drag-to-reorder
 
 - State is ready: `pins.toml` is an ordered `Vec<String>` (src/state.rs), so
   reorder = reorder the Vec + existing `save_pins()`. Nearly free.
-- DECIDED: dedicated favorites strip (matches SPEC section 3, the natural drag
-  target). Revisit later only if the strip feels wrong in use.
-- DECIDED: the `x` `p` chord lives in normal mode only (insert mode types into
-  the query). Needs a small chord/leader layer in src/vim.rs.
+- DECIDED: one continuous grid in the normal app panel. The empty-query order
+  puts favorites first and then other apps, with normal continuous wrapping.
+  A compact accent outline labeled `Favorites <3` follows the favorite cells,
+  including partial rows, without consuming grid slots or forcing a row break.
+- Search results keep their existing weighted fuzzy order and are click-only,
+  so searching cannot accidentally reorder the saved favorites.
+- There is no `:reorder` command or `x` `p` chord. Click a favorite to launch
+  it; right-click toggles its favorite star.
 - Drag outside the surface: possible via sctk's pointer-constraints, or keep
   the drag clamped inside the overlay. Minor, decide during implementation.
 
@@ -430,8 +434,8 @@ timeout_ms = 5000
 
 ## 8. Decisions
 
-1. **Drag UI**: DECIDED, dedicated favorites strip (revisit later if wanted).
-2. **`x p` chord**: DECIDED, normal mode only.
+1. **Drag UI**: DECIDED, continuous grid with an adaptive favorites outline.
+2. **Reorder entry**: direct dragging only; no command or vim chord.
 3. **Menu functions**: built-in registry for v1. Shell-action sketch reviewed
    and final (section 6.2): background thread, full environment inheritance,
    close-while-running overlay, `on_output` none/message/view (view reuses
